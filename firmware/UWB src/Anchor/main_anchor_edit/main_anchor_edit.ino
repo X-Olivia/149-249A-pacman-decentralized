@@ -14,8 +14,6 @@ This is an edit of https://github.com/Circuit-Digest/ESP32-DWM3000-UWB-Indoor-RT
 #define RESPONSE_TIMEOUT_MS 10 // Maximum time to wait for a response
 #define TX_ANTENNA_DELAY 16350
 unsigned long last_ranging_time = 0;
-#define MAX_RETRIES 3
-int retry_count = 0;
 
 static int rx_status;
 static int tx_status;
@@ -1824,12 +1822,6 @@ void loop()
     else if (millis() - last_ranging_time > RESPONSE_TIMEOUT_MS)
     {
       Serial.println("[WARNING] Timeout waiting for ranging request");
-      if (++retry_count > MAX_RETRIES)
-      {
-        Serial.println("[ERROR] Max retries reached, resetting radio");
-        resetRadio();
-        retry_count = 0;
-      }
       DWM3000.standardRX(); // Reset to listening mode
     }
     break;
@@ -1848,7 +1840,6 @@ void loop()
   case 2: // Awaiting response
     if (rx_status = DWM3000.receivedFrameSucc())  // Check Final Received
     {
-      retry_count = 0; // Reset on successful response
       DWM3000.clearSystemStatus();
       if (rx_status == 1)
       { // If frame reception was successful
@@ -1880,12 +1871,6 @@ void loop()
     else if (millis() - last_ranging_time > RESPONSE_TIMEOUT_MS)
     {
       Serial.println("[WARNING] Timeout waiting for second response");
-      if (++retry_count > MAX_RETRIES)
-      {
-        Serial.println("[ERROR] Max retries reached, resetting radio");
-        resetRadio();
-        retry_count = 0;
-      }
       curr_stage = 0;
       DWM3000.standardRX();
     }

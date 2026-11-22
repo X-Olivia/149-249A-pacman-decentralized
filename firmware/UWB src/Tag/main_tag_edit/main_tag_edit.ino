@@ -1502,7 +1502,7 @@ void loop()
     AnchorData *currentAnchor = getCurrentAnchor();
     int currentAnchorId = getCurrentAnchorId();
 
-    #define PROTOCOL_TIMEOUT_MS 100
+    #define PROTOCOL_TIMEOUT_MS 50
     static unsigned long last_poll_ms = 0;
 
     switch (curr_stage)
