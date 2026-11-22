@@ -42,8 +42,8 @@ bool wifiConnected = false;
 #define TX_ANTENNA_DELAY 16350
 
 // Ranging Configuration
-#define FILTER_SIZE 30 // For median filter
-#define MIN_DISTANCE 0
+#define FILTER_SIZE 5 // For median filter
+#define MIN_DISTANCE 1
 #define MAX_DISTANCE 1000.0
 
 // UWB Configuration
@@ -1502,9 +1502,17 @@ void loop()
     AnchorData *currentAnchor = getCurrentAnchor();
     int currentAnchorId = getCurrentAnchorId();
 
+    #define PROTOCOL_TIMEOUT_MS 100
+    static unsigned long last_poll_ms = 0;
+
     switch (curr_stage)
     {
     case 0: // Start ranging with current target
+        if (millis() - last_poll_ms < PROTOCOL_TIMEOUT_MS) {
+            break;
+        } else {
+            last_poll_ms = millis();
+        }
         // Reset timing measurements for current anchor
         currentAnchor->t_roundA = 0;
         currentAnchor->t_replyA = 0;
