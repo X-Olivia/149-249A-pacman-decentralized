@@ -1800,7 +1800,6 @@ void loop()
           {
             Serial.print("[WARNING] Unexpected stage: ");
             Serial.println(DWM3000.ds_getStage());
-            DWM3000.ds_sendErrorFrame();
             DWM3000.standardRX();
             curr_stage = 0;
           }
@@ -1817,8 +1816,9 @@ void loop()
       }
       else
       {
-        Serial.println("[ERROR] Receiver Error occurred!");
+        // Serial.println("[ERROR] Receiver Error occurred!");
         DWM3000.clearSystemStatus();
+        DWM3000.standardRX();
       }
     }
     else if (millis() - last_ranging_time > RESPONSE_TIMEOUT_MS)
@@ -1862,7 +1862,6 @@ void loop()
         {
           Serial.print("[WARNING] Unexpected stage: ");
           Serial.println(DWM3000.ds_getStage());
-          DWM3000.ds_sendErrorFrame();
           DWM3000.standardRX();
           curr_stage = 0;
         }
@@ -1873,8 +1872,9 @@ void loop()
       }
       else
       {
-        Serial.println("[ERROR] Receiver Error occurred!");
+        // Serial.println("[ERROR] Receiver Error occurred!");
         DWM3000.clearSystemStatus();
+        DWM3000.standardRX();
       }
     }
     else if (millis() - last_ranging_time > RESPONSE_TIMEOUT_MS)

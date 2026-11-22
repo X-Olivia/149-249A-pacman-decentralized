@@ -15,7 +15,9 @@ pkgs.mkShell {
     screen
     gdb
     #fzf
-    (python3.withPackages (ps: [
+    # nixpkgs only packages bleak for Linux (it builds against BlueZ).
+    # On macOS, bleak is pip-installed into .venv by the shellHook below.
+    (python3.withPackages (ps: pkgs.lib.optionals pkgs.stdenv.isLinux [
       ps.bleak
     ]))
   ];
@@ -37,7 +39,15 @@ pkgs.mkShell {
     echo "[shell] setup testbed"
     cd test/
     npm install
-    echo "[shell] hook end"
     cd ../
+  '' + pkgs.lib.optionalString pkgs.stdenv.isDarwin ''
+    echo "[shell] setup python venv with bleak (macOS)"
+    if [ ! -d .venv ]; then
+      python3 -m venv .venv
+    fi
+    source .venv/bin/activate
+    python3 -c "import bleak" 2>/dev/null || pip install --quiet bleak
+  '' + ''
+    echo "[shell] hook end"
     '';
 }

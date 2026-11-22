@@ -8,3 +8,6 @@ build/
 
 # MacOS junk
 .DS_Store
+
+# Python venv (macOS bleak install, see shell.nix)
+.venv/

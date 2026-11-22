@@ -1549,6 +1549,7 @@ void loop()
                 Serial.print("[ERROR] Receiver Error from Anchor ");
                 Serial.println(currentAnchorId);
                 DWM3000.clearSystemStatus();
+                curr_stage = 0;
             }
         }
         break;
@@ -1586,6 +1587,7 @@ void loop()
                 Serial.print("[ERROR] Receiver Error from Anchor ");
                 Serial.println(currentAnchorId);
                 DWM3000.clearSystemStatus();
+                curr_stage = 0;
             }
         }
         break;
