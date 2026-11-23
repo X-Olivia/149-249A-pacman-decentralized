@@ -6,6 +6,7 @@ This is an edit of https://github.com/Circuit-Digest/ESP32-DWM3000-UWB-Indoor-RT
 #include <BLEDevice.h>
 #include <BLEUtils.h>
 #include <BLEServer.h>
+#include <cassert>
 
 #define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
@@ -123,11 +124,7 @@ int config[] = {
     PHR_RATE_850KB     // PHR Rate
 };
 
-// Global variables
-static int rx_status;
-static int tx_status;
 static int current_anchor_index = 0; // Index into anchors array
-static int curr_stage = 0;
 
 // Anchor data structure
 struct AnchorData
@@ -152,45 +149,6 @@ struct AnchorData
     float fp_signal_strength = 0; // First Path RSSI in dBm
 };
 
-// Dynamic array of anchor data
-AnchorData anchors[NUM_ANCHORS];
-
-// Helper functions for anchor management
-void initializeAnchors()
-{
-    for (int i = 0; i < NUM_ANCHORS; i++)
-    {
-        anchors[i].anchor_id = FIRST_ANCHOR_ID + i;
-        // Initialize all other fields to zero (default constructor handles this)
-    }
-}
-
-AnchorData *getCurrentAnchor()
-{
-    return &anchors[current_anchor_index];
-}
-
-int getCurrentAnchorId()
-{
-    return anchors[current_anchor_index].anchor_id;
-}
-
-void switchToNextAnchor()
-{
-    current_anchor_index = (current_anchor_index + 1) % NUM_ANCHORS;
-}
-
-bool allAnchorsHaveValidData()
-{
-    for (int i = 0; i < NUM_ANCHORS; i++)
-    {
-        if (anchors[i].filtered_distance <= 0)
-        {
-            return false;
-        }
-    }
-    return true;
-}
 
 class DWM3000Class
 {
@@ -367,55 +325,6 @@ void updateFilteredDistance(AnchorData &data)
     {
         data.filtered_distance = 0;
     }
-}
-
-// Debug print function
-void printDebugInfo(int anchor, long long rx, long long tx, int t_round, int t_reply, int clock_offset)
-{
-    Serial.print("Anchor ");
-    Serial.print(anchor);
-    Serial.println(" Debug Info:");
-    Serial.print("RX timestamp: ");
-    Serial.println(rx);
-    Serial.print("TX timestamp: ");
-    Serial.println(tx);
-    Serial.print("t_round: ");
-    Serial.println(t_round);
-    Serial.print("t_reply: ");
-    Serial.println(t_reply);
-    Serial.print("Clock offset: ");
-    Serial.println(clock_offset);
-
-    int ranging_time = DWM3000.ds_processRTInfo(t_round, t_reply,
-                                                DWM3000.read(0x12, 0x04), DWM3000.read(0x12, 0x08), clock_offset);
-    Serial.print("Calculated distance: ");
-    Serial.println(DWM3000.convertToCM(ranging_time));
-}
-
-void printAllDistances()
-{
-    // Serial.print("Distances - ");
-    for (int i = 0; i < NUM_ANCHORS; i++)
-    {
-        // Serial.print("A");
-        // Serial.print(anchors[i].anchor_id);
-        // Serial.print(": ");
-        Serial.print("Dist:");
-        if (anchors[i].filtered_distance > 0)
-        {
-            DWM3000.printDouble(anchors[i].filtered_distance, 100, false);
-        }
-        else
-        {
-            // Serial.print("INVALID");
-        }
-
-        if (i < NUM_ANCHORS - 1)
-        {
-            // Serial.print(" | ");
-        }
-    }
-    Serial.println();
 }
 
 // Implementation of DWM3000Class methods
@@ -1307,122 +1216,27 @@ int DWM3000Class::checkForDevID()
     return 1;
 }
 
-void setup_bt() {
-  Serial.begin(115200);
-  Serial.println("Starting BLE work!");
+class Tag {
+  AnchorData anchors[NUM_ANCHORS];
+  int curr_stage, rx_status;
+  unsigned long last_poll_ms;
 
-  if (!BLEDevice::init("BLE tag")) {
-    Serial.println("BLE initialization failed!");
-    return;
+public:
+
+  Tag() {
+    // initialize anchors
+    for (int i = 0; i < NUM_ANCHORS; i++) {
+      anchors[i].anchor_id = FIRST_ANCHOR_ID + i;
+    }
   }
 
-  BLEServer *pServer = BLEDevice::createServer();
-  BLEService *pService = pServer->createService(SERVICE_UUID);
-  pServer->advertiseOnDisconnect(true);
-  pCharacteristic = pService->createCharacteristic(CHARACTERISTIC_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
-
-  pCharacteristic->setValue("Hello World says Neil");
-  pService->start();
-  // BLEAdvertising *pAdvertising = pServer->getAdvertising();  // this still is working for backward compatibility
-  BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
-  pAdvertising->addServiceUUID(SERVICE_UUID);
-  pAdvertising->setScanResponse(true);
-  pAdvertising->setMinPreferred(0x06);  // functions that help with iPhone connections issue
-  pAdvertising->setMaxPreferred(0x12);
-  BLEDevice::startAdvertising();
-  Serial.println("Characteristic defined! Now you can read it in your phone!");
-}
-
-void setup()
-{
-    Serial.begin(115200);
-    Serial1.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
-    // Initialize anchor array
-    initializeAnchors();
-
-    Serial.print("Initialized ");
-    Serial.print(NUM_ANCHORS);
-    Serial.println(" anchors:");
-    for (int i = 0; i < NUM_ANCHORS; i++)
-    {
-        Serial.print("  Anchor ");
-        Serial.print(i);
-        Serial.print(" - ID: ");
-        Serial.println(anchors[i].anchor_id);
-    }
-
-    // setup bluetooth server
-    setup_bt();
-
-    // Initialize UWB
-    DWM3000.begin();
-    DWM3000.hardReset();
-    delay(200);
-
-    if (!DWM3000.checkSPI())
-    {
-        Serial.println("[ERROR] Could not establish SPI Connection to DWM3000!");
-        while (1)
-            ;
-    }
-
-    while (!DWM3000.checkForIDLE())
-    {
-        Serial.println("[ERROR] IDLE1 FAILED\r");
-        delay(1000);
-    }
-
-    DWM3000.softReset();
-    delay(200);
-
-    if (!DWM3000.checkForIDLE())
-    {
-        Serial.println("[ERROR] IDLE2 FAILED\r");
-        while (1)
-            ;
-    }
-
-    DWM3000.init();
-    DWM3000.setupGPIO();
-    DWM3000.setTXAntennaDelay(TX_ANTENNA_DELAY);
-    DWM3000.setSenderID(TAG_ID);
-
-    Serial.println("> TAG - Three Anchor Ranging System <");
-    Serial.println("[INFO] Setup is finished.");
-    Serial.print("Antenna delay set to: ");
-    Serial.println(DWM3000.getTXAntennaDelay());
-
-    DWM3000.configureAsTX();
-    DWM3000.clearSystemStatus();
-}
-
-void loop()
-{
-    while (Serial1.available() > 0) {
-        char incomingChar = (char)Serial1.read();
-
-        if (incomingChar == '\n' || incomingChar == '\0' || rxIndex == MAX_MSG_LEN) {
-            rxBuffer[rxIndex] = '\0';
-
-            if (rxIndex > 0) {
-                pCharacteristic->setValue(rxBuffer);
-                pCharacteristic->notify();
-            }
-            rxIndex = 0; 
-        } 
-        else {
-            rxBuffer[rxIndex] = incomingChar;
-            rxIndex++;
-        }
-    }
+  void step() {
     AnchorData *currentAnchor = getCurrentAnchor();
     int currentAnchorId = getCurrentAnchorId();
 
     #define PROTOCOL_TIMEOUT_MS 50
-    static unsigned long last_poll_ms = 0;
 
-    switch (curr_stage)
-    {
+    switch (curr_stage) {
     case 0: // Start ranging with current target
         if (millis() - last_poll_ms < PROTOCOL_TIMEOUT_MS) {
             break;
@@ -1554,4 +1368,131 @@ void loop()
         curr_stage = 0;
         break;
     }
+  }
+
+private:
+  AnchorData *getCurrentAnchor() {
+      return &anchors[current_anchor_index];
+  }
+
+  int getCurrentAnchorId() {
+      return anchors[current_anchor_index].anchor_id;
+  }
+
+  void switchToNextAnchor() {
+      current_anchor_index = (current_anchor_index + 1) % NUM_ANCHORS;
+  }
+
+  void printAllDistances() {
+    for (int i = 0; i < NUM_ANCHORS; i++) {
+      Serial.print("Dist:");
+      if (anchors[i].filtered_distance > 0) {
+        DWM3000.printDouble(anchors[i].filtered_distance, 100, false);
+      }
+      Serial.println();
+    }
+  }
+};
+
+Tag tag;
+
+void setup_bt() {
+  Serial.begin(115200);
+  Serial.println("Starting BLE work!");
+
+  if (!BLEDevice::init("BLE tag")) {
+    Serial.println("BLE initialization failed!");
+    return;
+  }
+
+  BLEServer *pServer = BLEDevice::createServer();
+  BLEService *pService = pServer->createService(SERVICE_UUID);
+  pServer->advertiseOnDisconnect(true);
+  pCharacteristic = pService->createCharacteristic(CHARACTERISTIC_UUID, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY);
+
+  pCharacteristic->setValue("Hello World says Neil");
+  pService->start();
+  // BLEAdvertising *pAdvertising = pServer->getAdvertising();  // this still is working for backward compatibility
+  BLEAdvertising *pAdvertising = BLEDevice::getAdvertising();
+  pAdvertising->addServiceUUID(SERVICE_UUID);
+  pAdvertising->setScanResponse(true);
+  pAdvertising->setMinPreferred(0x06);  // functions that help with iPhone connections issue
+  pAdvertising->setMaxPreferred(0x12);
+  BLEDevice::startAdvertising();
+  Serial.println("Characteristic defined! Now you can read it in your phone!");
+}
+
+void setup() {
+    Serial.begin(115200);
+
+    // data to the Pololu
+    Serial1.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
+    Serial.println("Initialized");
+
+    // setup bluetooth server
+    setup_bt();
+
+    // Initialize UWB
+    DWM3000.begin();
+    DWM3000.hardReset();
+    delay(200);
+
+    if (!DWM3000.checkSPI())
+    {
+        Serial.println("[ERROR] Could not establish SPI Connection to DWM3000!");
+        while (1)
+            ;
+    }
+
+    while (!DWM3000.checkForIDLE())
+    {
+        Serial.println("[ERROR] IDLE1 FAILED\r");
+        delay(1000);
+    }
+
+    DWM3000.softReset();
+    delay(200);
+
+    if (!DWM3000.checkForIDLE())
+    {
+        Serial.println("[ERROR] IDLE2 FAILED\r");
+        while (1)
+            ;
+    }
+
+    DWM3000.init();
+    DWM3000.setupGPIO();
+    DWM3000.setTXAntennaDelay(TX_ANTENNA_DELAY);
+    DWM3000.setSenderID(TAG_ID);
+
+    Serial.println("> TAG - Three Anchor Ranging System <");
+    Serial.println("[INFO] Setup is finished.");
+    Serial.print("Antenna delay set to: ");
+    Serial.println(DWM3000.getTXAntennaDelay());
+
+    DWM3000.configureAsTX();
+    DWM3000.clearSystemStatus();
+}
+
+void loop()
+{
+    while (Serial1.available() > 0) {
+        char incomingChar = (char)Serial1.read();
+
+        if (incomingChar == '\n' || incomingChar == '\0' || rxIndex == MAX_MSG_LEN) {
+            rxBuffer[rxIndex] = '\0';
+
+            if (rxIndex > 0) {
+                pCharacteristic->setValue(rxBuffer);
+                pCharacteristic->notify();
+            }
+            rxIndex = 0; 
+        } 
+        else {
+            rxBuffer[rxIndex] = incomingChar;
+            rxIndex++;
+        }
+    }
+    
+    tag.step();
 }
