@@ -2,8 +2,6 @@
 This is an edit of https://github.com/Circuit-Digest/ESP32-DWM3000-UWB-Indoor-RTLS-Tracker
 */
 #include <SPI.h>
-#include <WiFi.h>
-#include <WiFiClient.h>
 #include <Arduino.h>
 #include <BLEDevice.h>
 #include <BLEUtils.h>
@@ -15,14 +13,6 @@ BLECharacteristic *pCharacteristic;
 const size_t MAX_MSG_LEN = 128;
 char rxBuffer[MAX_MSG_LEN + 1];
 size_t rxIndex = 0;
-
-// WiFi Configuration
-const char *ssid = "Sxxxxxxxx";
-const char *password = "cxxxxxxxx";
-const char *host = "192.168.xxx.xx"; // Your PC's IP address
-const int port = 7007;             // Choose a port number
-WiFiClient client;
-bool wifiConnected = false;
 
 // UART Setup
 #define RX_PIN 20
@@ -314,83 +304,6 @@ private:
 };
 
 DWM3000Class DWM3000;
-
-// WiFi Functions
-void connectToWiFi()
-{
-    Serial.println("Connecting to WiFi...");
-    WiFi.begin(ssid, password);
-
-    int attempts = 0;
-    while (WiFi.status() != WL_CONNECTED && attempts < 20)
-    {
-        delay(500);
-        Serial.print(".");
-        attempts++;
-    }
-
-    if (WiFi.status() == WL_CONNECTED)
-    {
-        wifiConnected = true;
-        Serial.println("\nWiFi connected");
-        Serial.print("IP address: ");
-        Serial.println(WiFi.localIP());
-    }
-    else
-    {
-        Serial.println("\nFailed to connect to WiFi");
-    }
-}
-
-void sendDataOverWiFi()
-{
-    if (!wifiConnected)
-    {
-        connectToWiFi();
-        if (!wifiConnected)
-            return;
-    }
-
-    if (!client.connected())
-    {
-        if (!client.connect(host, port))
-        {
-            Serial.println("Connection to host failed");
-            wifiConnected = false;
-            return;
-        }
-    }
-
-    // Create JSON structure dynamically based on number of anchors
-    String data = "{\"tag_id\":" + String(TAG_ID) + ",\"anchors\":{";
-
-    for (int i = 0; i < NUM_ANCHORS; i++)
-    {
-        data += "\"A" + String(anchors[i].anchor_id) + "\":{";
-        data += "\"distance\":" + String(anchors[i].filtered_distance, 2) + ",";
-        data += "\"raw\":" + String(anchors[i].distance, 2) + ",";
-        data += "\"rssi\":" + String(anchors[i].signal_strength, 2) + ",";
-        data += "\"fp_rssi\":" + String(anchors[i].fp_signal_strength, 2) + ",";
-        data += "\"round_time\":" + String(anchors[i].t_roundA) + ",";
-        data += "\"reply_time\":" + String(anchors[i].t_replyA) + ",";
-        data += "\"clock_offset\":" + String((double)DWM3000.getClockOffset(anchors[i].clock_offset), 6);
-        data += "}";
-
-        // Add comma if not the last anchor
-        if (i < NUM_ANCHORS - 1)
-        {
-            data += ",";
-        }
-    }
-
-    data += "}}\n";
-
-    client.print(data);
-
-    // For debugging, print the JSON to serial
-    Serial.println("Sent JSON data:");
-    Serial.println(data);
-}
 
 // Helper function to validate distance
 bool isValidDistance(float distance)
@@ -1438,9 +1351,6 @@ void setup()
         Serial.println(anchors[i].anchor_id);
     }
 
-    // Connect to WiFi first
-    // connectToWiFi();
-
     // setup bluetooth server
     setup_bt();
 
@@ -1478,7 +1388,6 @@ void setup()
     DWM3000.setSenderID(TAG_ID);
 
     Serial.println("> TAG - Three Anchor Ranging System <");
-    Serial.println("> With WiFi Communication <\n");
     Serial.println("[INFO] Setup is finished.");
     Serial.print("Antenna delay set to: ");
     Serial.println(DWM3000.getTXAntennaDelay());
@@ -1632,12 +1541,6 @@ void loop()
 
         // Print current distances
         printAllDistances();
-
-        // Send data over WiFi if all anchors have valid data
-        if (allAnchorsHaveValidData())
-        {
-            // sendDataOverWiFi();
-        }
 
         // Switch to next anchor
         switchToNextAnchor();
