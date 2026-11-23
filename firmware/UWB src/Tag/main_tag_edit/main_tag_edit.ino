@@ -787,13 +787,20 @@ int DWM3000Class::ds_processRTInfo(int t_roundA, int t_replyA, int t_roundB, int
         Serial.println(t_replyB);
     }
 
-    int reply_diff = t_replyA - t_replyB;
-    long double clock_offset = t_replyA > t_replyB ? 1.0 + getClockOffset(clk_offset) : 1.0 - getClockOffset(clk_offset);
-    int first_rt = t_roundA - t_replyB;
-    int second_rt = t_roundB - t_replyA;
-    int combined_rt = (first_rt + second_rt - (reply_diff - (reply_diff * clock_offset))) / 2;
-    int combined_rt_raw = (first_rt + second_rt) / 2;
-    return combined_rt / 2;
+    // From paper: "An alternative double-sided two-way ranging method"
+    // Link: https://ieeexplore.ieee.org/stamp/stamp.jsp?tp=&arnumber=7822844
+    // Idea:
+    //  Notation:
+    //      T_f (time of flight, i.e. 1/2 RTT)
+    //      R_a, R_b (round trip time for A/B sending a message and receiving a reply)
+    //      D_a, D_b (reply time, which is kind of badly named, and is actually the processing time)
+    //  After doing some algebra, you can get that T_f equals:
+    //
+    //  T_f = ((R_a * R_b) - (D_a * D_b)) / (R_a + D_a + R_b + D_b)
+
+    int64_t Ra = t_roundA, Rb = t_roundB;
+    int64_t Da = t_replyA, Db = t_replyB;
+    return (int)(((Ra * Rb) - (Da * Db)) / (Ra + Da + Rb + Db));
 }
 
 int DWM3000Class::ds_getStage()
