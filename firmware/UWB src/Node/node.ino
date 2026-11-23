@@ -1394,7 +1394,149 @@ private:
   }
 };
 
+class Anchor {
+  unsigned long last_ranging_time;
+  long long rx, tx; int rx_status, tx_status;
+  int t_roundB, t_replyB;
+  int curr_stage;
+public:
+
+  void step() {
+    #define ANCHOR_ID 1
+    #define RESPONSE_TIMEOUT_MS 10
+    
+    if (DWM3000.receivedFrameSucc() == 1 && DWM3000.ds_getStage() == 1 && DWM3000.getDestinationID() == ANCHOR_ID) {
+      // Reset session if new ranging request arrives
+      if (curr_stage != 0) {
+        Serial.println("[INFO] New request - resetting session");
+        curr_stage = t_roundB = t_replyB = 0;
+      }
+    }
+    switch (curr_stage) {
+    case 0: // Await ranging
+      t_roundB = 0;
+      t_replyB = 0;
+      last_ranging_time = millis(); // Reset timeout timer
+
+      if (rx_status = DWM3000.receivedFrameSucc())  // Check Poll Received
+      {
+        DWM3000.clearSystemStatus();
+        if (rx_status == 1)
+        { // If frame reception was successful
+          // Only respond if frame is addressed to us
+          if (DWM3000.getDestinationID() == ANCHOR_ID)
+          {
+            if (DWM3000.ds_isErrorFrame())
+            {
+              Serial.println("[WARNING] Received error frame!");
+              curr_stage = 0;
+              DWM3000.standardRX();
+            }
+            else if (DWM3000.ds_getStage() != 1)
+            {
+              Serial.print("[WARNING] Unexpected stage: ");
+              Serial.println(DWM3000.ds_getStage());
+              DWM3000.standardRX();
+              curr_stage = 0;
+            }
+            else
+            {
+              curr_stage = 1; // Move to send response
+            }
+          }
+          else
+          {
+            // Not for us, go back to RX
+            DWM3000.standardRX();
+          }
+        }
+        else
+        {
+          // Serial.println("[ERROR] Receiver Error occurred!");
+          DWM3000.clearSystemStatus();
+          DWM3000.standardRX();
+        }
+      }
+      else if (millis() - last_ranging_time > RESPONSE_TIMEOUT_MS)
+      {
+        Serial.println("[WARNING] Timeout waiting for ranging request");
+        DWM3000.standardRX(); // Reset to listening mode
+      }
+      break;
+
+    case 1: // Ranging received. Sending response
+      DWM3000.ds_sendFrame(2);  // Sends "Response" (Stage 2)
+
+      rx = DWM3000.readRXTimestamp(); // Reads T2 (Time Poll Arrived)
+      tx = DWM3000.readTXTimestamp(); // Reads T3 (Time Response Sent)
+
+      t_replyB = tx - rx; // Calculates t_replyB (T3 - T2)
+      curr_stage = 2; // Move to wait for Final
+      last_ranging_time = millis(); // Reset timeout timer
+      break;
+
+    case 2: // Awaiting response
+      if (rx_status = DWM3000.receivedFrameSucc())  // Check Final Received
+      {
+        DWM3000.clearSystemStatus();
+        if (rx_status == 1)
+        { // If frame reception was successful
+          if (DWM3000.ds_isErrorFrame())
+          {
+            Serial.println("[WARNING] Received error frame!");
+            curr_stage = 0;
+            DWM3000.standardRX();
+          }
+          else if (DWM3000.ds_getStage() != 3)
+          {
+            Serial.print("[WARNING] Unexpected stage: ");
+            Serial.println(DWM3000.ds_getStage());
+            DWM3000.standardRX();
+            curr_stage = 0;
+          }
+          else
+          {
+            curr_stage = 3; // Move to calculate and report
+          }
+        }
+        else
+        {
+          // Serial.println("[ERROR] Receiver Error occurred!");
+          DWM3000.clearSystemStatus();
+          DWM3000.standardRX();
+        }
+      }
+      else if (millis() - last_ranging_time > RESPONSE_TIMEOUT_MS)
+      {
+        Serial.println("[WARNING] Timeout waiting for second response");
+        curr_stage = 0;
+        DWM3000.standardRX();
+      }
+      break;
+
+    case 3: // Second response received. Sending information frame
+      rx = DWM3000.readRXTimestamp(); // Reads T6 (Time Final Arrived)
+      t_roundB = rx - tx; // Calculate Anchor's Round Trip: (Time Final Arrived - Time Response Sent)
+      DWM3000.ds_sendRTInfo(t_roundB, t_replyB);  // Sends DATA packet containing these two integers
+
+      curr_stage = 0; // Reset for next ranging
+      DWM3000.standardRX();
+      break;
+
+    default:
+      Serial.print("[ERROR] Entered unknown stage (");
+      Serial.print(curr_stage);
+      Serial.println("). Reverting back to stage 0");
+
+      curr_stage = 0;
+      DWM3000.standardRX();
+      break;
+    }
+  }
+};
+
 Tag tag;
+Anchor anchor;
 
 void setup_bt() {
   Serial.begin(115200);
@@ -1474,25 +1616,24 @@ void setup() {
     DWM3000.clearSystemStatus();
 }
 
-void loop()
-{
-    while (Serial1.available() > 0) {
-        char incomingChar = (char)Serial1.read();
+void loop() {
+  while (Serial1.available() > 0) {
+    char incomingChar = (char)Serial1.read();
 
-        if (incomingChar == '\n' || incomingChar == '\0' || rxIndex == MAX_MSG_LEN) {
-            rxBuffer[rxIndex] = '\0';
+    if (incomingChar == '\n' || incomingChar == '\0' || rxIndex == MAX_MSG_LEN) {
+      rxBuffer[rxIndex] = '\0';
 
-            if (rxIndex > 0) {
-                pCharacteristic->setValue(rxBuffer);
-                pCharacteristic->notify();
-            }
-            rxIndex = 0; 
-        } 
-        else {
-            rxBuffer[rxIndex] = incomingChar;
-            rxIndex++;
-        }
+      if (rxIndex > 0) {
+        pCharacteristic->setValue(rxBuffer);
+        pCharacteristic->notify();
+      }
+      rxIndex = 0; 
+    } 
+    else {
+      rxBuffer[rxIndex] = incomingChar;
+      rxIndex++;
     }
+  }
     
-    tag.step();
+  tag.step();
 }
