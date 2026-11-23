@@ -42,7 +42,7 @@ bool wifiConnected = false;
 #define TX_ANTENNA_DELAY 16350
 
 // Ranging Configuration
-#define FILTER_SIZE 5 // For median filter
+#define FILTER_SIZE 15 // For median filter
 #define MIN_DISTANCE 1
 #define MAX_DISTANCE 1000.0
 
@@ -910,13 +910,13 @@ void DWM3000Class::setDestinationID(int destID)
 int DWM3000Class::receivedFrameSucc()
 {
     int sys_stat = read(GEN_CFG_AES_LOW_REG, 0x44);
-    if ((sys_stat & SYS_STATUS_FRAME_RX_SUCC) > 0)
-    {
-        return 1;
-    }
-    else if ((sys_stat & SYS_STATUS_RX_ERR) > 0)
+    if ((sys_stat & SYS_STATUS_RX_ERR) > 0)
     {
         return 2;
+    }
+    else if ((sys_stat & SYS_STATUS_FRAME_RX_SUCC) > 0)
+    {
+        return 1;
     }
     return 0;
 }
@@ -1589,6 +1589,14 @@ void loop()
                 {
                     Serial.print("[WARNING] Error frame from Anchor ");
                     Serial.println(currentAnchorId);
+                    curr_stage = 0;
+                }
+                else if (DWM3000.ds_getStage() != 4) {
+                    Serial.print("[WARNING] Unexpected stage from Anchor ");
+                    Serial.print(currentAnchorId);
+                    Serial.print(": ");
+                    Serial.println(DWM3000.ds_getStage());
+                    DWM3000.ds_sendErrorFrame();
                     curr_stage = 0;
                 }
                 else
