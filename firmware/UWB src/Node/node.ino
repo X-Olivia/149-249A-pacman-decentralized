@@ -1220,10 +1220,13 @@ int DWM3000Class::checkForDevID()
     return 1;
 }
 
+#define RESPONSE_TIMEOUT_MS 25
+
 class Tag {
   AnchorData anchors[NUM_ANCHORS];
   int curr_stage, rx_status;
   int current_anchor_index;
+  unsigned long last_ranging_time;
 
 public:
 
@@ -1250,36 +1253,24 @@ public:
         DWM3000.ds_sendFrame(1);    // Sends "Poll" (Stage 1)
         currentAnchor->tx = DWM3000.readTXTimestamp(); // Saves T1 (Time Sent)
         curr_stage = 1; // Move to wait for response
+        last_ranging_time = millis();
         break;
 
     case 1: // Await first response
         if (rx_status = DWM3000.receivedFrameSucc())    // Response Received
         {
             DWM3000.clearSystemStatus();
-            if (rx_status == 1)
-            {
-                if (DWM3000.ds_isErrorFrame())
-                {
-                    Serial.print("[WARNING] Error frame from Anchor ");
-                    Serial.print(currentAnchorId);
-                    Serial.print("! Signal strength: ");
-                    Serial.print(DWM3000.getSignalStrength());
-                    Serial.println(" dBm");
-                    curr_stage = 0;
-                    is_finished = true;
-                }
-                else if (DWM3000.ds_getStage() != 2)
-                {
+            if (rx_status == 1) {
+                if (DWM3000.ds_getStage() != 2) {
                     Serial.print("[WARNING] Unexpected stage from Anchor ");
                     Serial.print(currentAnchorId);
                     Serial.print(": ");
                     Serial.println(DWM3000.ds_getStage());
-                    DWM3000.ds_sendErrorFrame();
+
                     curr_stage = 0;
                     is_finished = true;
                 }
-                else
-                {
+                else {
                     curr_stage = 2; // Move to send Final
                 }
             }
@@ -1292,6 +1283,12 @@ public:
                 is_finished = true;
             }
         }
+        else if (millis() - last_ranging_time > RESPONSE_TIMEOUT_MS) {
+          Serial.println("[WARNING] Timeout waiting for 1st ranging response");
+          DWM3000.standardRX();
+          curr_stage = 0;
+          is_finished = true;
+        }
         break;
 
     case 2: // Response received. Send second ranging
@@ -1302,32 +1299,23 @@ public:
         currentAnchor->t_replyA = currentAnchor->tx - currentAnchor->rx;    // Calculate Tag's Reply Time: (Time Final Sent - Time Response Arrived)
 
         curr_stage = 3; // Move to wait for Report
+        last_ranging_time = millis();
         break;
 
     case 3: // Await second response
         if (rx_status = DWM3000.receivedFrameSucc())    // Report Received
         {
             DWM3000.clearSystemStatus();
-            if (rx_status == 1)
-            {
-                if (DWM3000.ds_isErrorFrame())
-                {
-                    Serial.print("[WARNING] Error frame from Anchor ");
-                    Serial.println(currentAnchorId);
-                    curr_stage = 0;
-                    is_finished = true;
-                }
-                else if (DWM3000.ds_getStage() != 4) {
+            if (rx_status == 1) {
+                if (DWM3000.ds_getStage() != 4) {
                     Serial.print("[WARNING] Unexpected stage from Anchor ");
                     Serial.print(currentAnchorId);
                     Serial.print(": ");
                     Serial.println(DWM3000.ds_getStage());
-                    DWM3000.ds_sendErrorFrame();
                     curr_stage = 0;
                     is_finished = true;
                 }
-                else
-                {
+                else {
                     currentAnchor->clock_offset = DWM3000.getRawClockOffset();
                     curr_stage = 4; // Move to calculation
                 }
@@ -1340,6 +1328,12 @@ public:
                 curr_stage = 0;
                 is_finished = true;
             }
+        }
+        else if (millis() - last_ranging_time > RESPONSE_TIMEOUT_MS) {
+          Serial.println("[WARNING] Timeout waiting for 2nd ranging response");
+          DWM3000.standardRX();
+          curr_stage = 0;
+          is_finished = true;
         }
         break;
 
@@ -1409,7 +1403,6 @@ public:
 
   void step() {
     #define ANCHOR_ID 1
-    #define RESPONSE_TIMEOUT_MS 10
     
     if (DWM3000.receivedFrameSucc() == 1 && DWM3000.ds_getStage() == 1 && DWM3000.getDestinationID() == ANCHOR_ID) {
       // Reset session if new ranging request arrives
@@ -1422,7 +1415,6 @@ public:
     case 0: // Await ranging
       t_roundB = 0;
       t_replyB = 0;
-      last_ranging_time = millis(); // Reset timeout timer
 
       if (rx_status = DWM3000.receivedFrameSucc())  // Check Poll Received
       {
@@ -1430,23 +1422,14 @@ public:
         if (rx_status == 1)
         { // If frame reception was successful
           // Only respond if frame is addressed to us
-          if (DWM3000.getDestinationID() == ANCHOR_ID)
-          {
-            if (DWM3000.ds_isErrorFrame())
-            {
-              Serial.println("[WARNING] Received error frame!");
-              curr_stage = 0;
-              DWM3000.standardRX();
-            }
-            else if (DWM3000.ds_getStage() != 1)
-            {
+          if (DWM3000.getDestinationID() == ANCHOR_ID) {
+            if (DWM3000.ds_getStage() != 1) {
               Serial.print("[WARNING] Unexpected stage: ");
               Serial.println(DWM3000.ds_getStage());
               DWM3000.standardRX();
               curr_stage = 0;
             }
-            else
-            {
+            else {
               curr_stage = 1; // Move to send response
             }
           }
@@ -1462,11 +1445,6 @@ public:
           DWM3000.clearSystemStatus();
           DWM3000.standardRX();
         }
-      }
-      else if (millis() - last_ranging_time > RESPONSE_TIMEOUT_MS)
-      {
-        Serial.println("[WARNING] Timeout waiting for ranging request");
-        DWM3000.standardRX(); // Reset to listening mode
       }
       break;
 
@@ -1485,23 +1463,14 @@ public:
       if (rx_status = DWM3000.receivedFrameSucc())  // Check Final Received
       {
         DWM3000.clearSystemStatus();
-        if (rx_status == 1)
-        { // If frame reception was successful
-          if (DWM3000.ds_isErrorFrame())
-          {
-            Serial.println("[WARNING] Received error frame!");
-            curr_stage = 0;
-            DWM3000.standardRX();
-          }
-          else if (DWM3000.ds_getStage() != 3)
-          {
+        if (rx_status == 1) { // If frame reception was successful
+          if (DWM3000.ds_getStage() != 3) {
             Serial.print("[WARNING] Unexpected stage: ");
             Serial.println(DWM3000.ds_getStage());
             DWM3000.standardRX();
             curr_stage = 0;
           }
-          else
-          {
+          else {
             curr_stage = 3; // Move to calculate and report
           }
         }
