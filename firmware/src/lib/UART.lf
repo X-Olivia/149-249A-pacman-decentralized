@@ -26,7 +26,7 @@ reactor UART {
     output uwb_out: string
     output bt_out: string
     input bt_in: string
-    timer poll(0, 500 usec)
+    timer poll(0, 10 ms)
 
     reaction(startup) {=
         uart_init(uart0, 9600);
