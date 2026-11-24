@@ -10,6 +10,9 @@ import Display from "lib/Display.lf"
 import Motors from "lib/Motors.lf"
 import Line from "lib/Line.lf"
 
+import UWB from "lib/UWB.lf"
+import UART from "lib/UART.lf"
+
 reactor Robot {
   preamble {=
     #include <stdbool.h>
@@ -69,6 +72,10 @@ reactor Robot {
   line = new Line()
   disp = new Display()
 
+  uwb = new UWB()
+  uart = new UART()
+  uart.uwb_out->uwb.uart_data
+
   timer t(0, 20 ms)
   state count: int = 0
   logical action clear
@@ -109,6 +116,41 @@ reactor Robot {
   }
 
   mode DRIVING {
+    reaction(line.reflect, uwb.dist) -> reset(MOVE_FORWARD), reset(EMERGENCY_TURN), disp.line0, clear, motor.left_power, motor.right_power {=
+      static char buf[17];
+      snprintf(buf, 17, "Dist: %.2f cm", uwb.dist->value);
+      lf_set(disp.line0, buf);
+      if (uwb.dist->value > 0.0 && uwb.dist->value < 40.0) {
+        lf_set_mode(EMERGENCY_TURN);
+        return;
+      }
+
+      if (is_turn(line.reflect->value)) {
+        self->detectedLeft = left_turn_possible(line.reflect->value);
+        self->detectedRight = right_turn_possible(line.reflect->value);
+        lf_set_mode(MOVE_FORWARD);
+        return;
+      }
+
+      float correction = compute_pd(line.reflect->value, self->err_prev);
+      self->err_prev = _compute_err(line.reflect->value);
+
+      self->leftPower = _clamp(self->leftPower + correction);
+      self->rightPower = _clamp(self->rightPower - correction);
+        
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+    =}
+
+    reaction(reset) -> motor.left_power, motor.right_power {=
+      self->leftPower = self->rightPower = 0.1f;
+      self->detectedLeft = self->detectedRight = false;
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+    =}
+  }
+
+  mode DRIVE_UNTIL_TURN {
     reaction(line.reflect) -> reset(MOVE_FORWARD), clear, motor.left_power, motor.right_power {=
       if (is_turn(line.reflect->value)) {
         self->detectedLeft = left_turn_possible(line.reflect->value);
@@ -189,6 +231,20 @@ reactor Robot {
       lf_set(motor.left_power, self->leftPower);
       lf_set(motor.right_power, self->rightPower);
       lf_schedule(clear, SEC(0.55));
+    =}
+  }
+
+  mode EMERGENCY_TURN {
+    reaction (clear) -> reset(DRIVE_UNTIL_TURN) {=
+      lf_set_mode(DRIVE_UNTIL_TURN);
+    =}
+
+    reaction (reset) -> clear, motor.left_power, motor.right_power {=
+      self->leftPower = -0.1f;
+      self->rightPower = 0.1f;
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+      lf_schedule(clear, SEC(1.15));
     =}
   }
 }
