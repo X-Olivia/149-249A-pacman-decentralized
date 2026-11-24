@@ -7,6 +7,7 @@ This is an edit of https://github.com/Circuit-Digest/ESP32-DWM3000-UWB-Indoor-RT
 #include <BLEUtils.h>
 #include <BLEServer.h>
 #include <cassert>
+#include <stdbool.h>
 
 #define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
@@ -124,8 +125,6 @@ int config[] = {
     PHR_RATE_850KB     // PHR Rate
 };
 
-static int current_anchor_index = 0; // Index into anchors array
-
 // Anchor data structure
 struct AnchorData
 {
@@ -222,6 +221,7 @@ public:
     static void standardTX();
     static void standardRX();
     static void TXInstantRX();
+    static void forceIdle();
 
     // DWM3000 Firmware Interaction
     static void softReset();
@@ -943,6 +943,10 @@ void DWM3000Class::TXInstantRX()
     writeFastCommand(0x0C);
 }
 
+void DWM3000Class::forceIdle() {
+  writeFastCommand(0x00);
+}
+
 void DWM3000Class::softReset()
 {
     clearAONConfig();
@@ -1219,7 +1223,7 @@ int DWM3000Class::checkForDevID()
 class Tag {
   AnchorData anchors[NUM_ANCHORS];
   int curr_stage, rx_status;
-  unsigned long last_poll_ms;
+  int current_anchor_index;
 
 public:
 
@@ -1230,19 +1234,14 @@ public:
     }
   }
 
-  void step() {
+  bool step() {
     AnchorData *currentAnchor = getCurrentAnchor();
     int currentAnchorId = getCurrentAnchorId();
 
-    #define PROTOCOL_TIMEOUT_MS 50
+    bool is_finished = false;
 
     switch (curr_stage) {
     case 0: // Start ranging with current target
-        if (millis() - last_poll_ms < PROTOCOL_TIMEOUT_MS) {
-            break;
-        } else {
-            last_poll_ms = millis();
-        }
         // Reset timing measurements for current anchor
         currentAnchor->t_roundA = 0;
         currentAnchor->t_replyA = 0;
@@ -1267,6 +1266,7 @@ public:
                     Serial.print(DWM3000.getSignalStrength());
                     Serial.println(" dBm");
                     curr_stage = 0;
+                    is_finished = true;
                 }
                 else if (DWM3000.ds_getStage() != 2)
                 {
@@ -1276,6 +1276,7 @@ public:
                     Serial.println(DWM3000.ds_getStage());
                     DWM3000.ds_sendErrorFrame();
                     curr_stage = 0;
+                    is_finished = true;
                 }
                 else
                 {
@@ -1288,6 +1289,7 @@ public:
                 Serial.println(currentAnchorId);
                 DWM3000.clearSystemStatus();
                 curr_stage = 0;
+                is_finished = true;
             }
         }
         break;
@@ -1313,6 +1315,7 @@ public:
                     Serial.print("[WARNING] Error frame from Anchor ");
                     Serial.println(currentAnchorId);
                     curr_stage = 0;
+                    is_finished = true;
                 }
                 else if (DWM3000.ds_getStage() != 4) {
                     Serial.print("[WARNING] Unexpected stage from Anchor ");
@@ -1321,6 +1324,7 @@ public:
                     Serial.println(DWM3000.ds_getStage());
                     DWM3000.ds_sendErrorFrame();
                     curr_stage = 0;
+                    is_finished = true;
                 }
                 else
                 {
@@ -1334,6 +1338,7 @@ public:
                 Serial.println(currentAnchorId);
                 DWM3000.clearSystemStatus();
                 curr_stage = 0;
+                is_finished = true;
             }
         }
         break;
@@ -1355,10 +1360,8 @@ public:
 
         // Print current distances
         printAllDistances();
-
-        // Switch to next anchor
-        switchToNextAnchor();
         curr_stage = 0;
+        is_finished = true;
         break;
 
     default:
@@ -1366,8 +1369,11 @@ public:
         Serial.print(curr_stage);
         Serial.println("). Reverting back to stage 0");
         curr_stage = 0;
+        is_finished = true;
         break;
     }
+
+    return is_finished;
   }
 
 private:
@@ -1533,6 +1539,10 @@ public:
       break;
     }
   }
+
+  bool is_inactive() {
+    return curr_stage == 0;
+  }
 };
 
 Tag tag;
@@ -1616,6 +1626,9 @@ void setup() {
     DWM3000.clearSystemStatus();
 }
 
+enum state_t { INIT, ANCHOR_BEFORE, MEASURING, ANCHOR_AFTER };
+enum state_t state = INIT;
+
 void loop() {
   while (Serial1.available() > 0) {
     char incomingChar = (char)Serial1.read();
@@ -1634,6 +1647,42 @@ void loop() {
       rxIndex++;
     }
   }
+
+  #define INT_LENGTH_MS 100
+  static int time_start_int_ms = 0;
+  static int when_to_measure_ms = 0;
+
+  bool is_finished = false;
     
-  tag.step();
+  switch (state) {
+  case INIT:
+    time_start_int_ms = millis();
+    when_to_measure_ms = time_start_int_ms + (rand() % INT_LENGTH_MS);
+    Serial.printf("Time Start: %d, Measure Time: %d\n", time_start_int_ms, when_to_measure_ms);
+    DWM3000.standardRX();
+    state = ANCHOR_BEFORE;
+    break;
+  case ANCHOR_BEFORE:
+    if (millis() >= when_to_measure_ms && anchor.is_inactive()) {
+      DWM3000.forceIdle();
+      state = MEASURING;
+    } else {
+      anchor.step();
+    }
+    break;
+  case MEASURING:
+    is_finished = tag.step();
+    if (is_finished) {
+      DWM3000.standardRX();
+      state = ANCHOR_AFTER;
+    }
+    break;
+  case ANCHOR_AFTER:
+    if (millis() >= time_start_int_ms + INT_LENGTH_MS && anchor.is_inactive()) {
+      state = INIT;
+    } else {
+      anchor.step();
+    }
+    break;
+  }
 }
