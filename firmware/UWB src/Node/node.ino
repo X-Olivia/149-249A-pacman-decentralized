@@ -1626,7 +1626,7 @@ void loop() {
   switch (state) {
   case INIT:
     time_start_int_ms = millis();
-    when_to_measure_ms = time_start_int_ms + (rand() % INT_LENGTH_MS);
+    when_to_measure_ms = time_start_int_ms + random(INT_LENGTH_MS);
     Serial.printf("Time Start: %d, Measure Time: %d\n", time_start_int_ms, when_to_measure_ms);
     DWM3000.standardRX();
     state = ANCHOR_BEFORE;
