@@ -13,18 +13,37 @@ preamble {=
   #include "hardware/gpio.h"
 =}
 
+// reactor Bluetooth {
+//   output cmd: char
+//   timer poll(0, 10 msec)
+
+//   //Sets UART pins and baud rate
+//   reaction(startup) {=
+//     gpio_set_function(28, GPIO_FUNC_UART);  // GP28 = TX -> HM-10 RX
+//     gpio_set_function(29, GPIO_FUNC_UART);  // GP29 = RX <- HM-10 TX
+//     uart_init(uart0, 9600);
+//   =}
+
+//   //Checks to see if there is a command
+//   reaction(poll) -> cmd {=
+//     if (uart_is_readable(uart0)) {
+//       lf_set(cmd, uart_getc(uart0));
+//     }
+//   =}
+// }
+
 reactor Bluetooth {
   output cmd: char
   timer poll(0, 10 msec)
 
-  //Sets UART pins and baud rate
+  // Sets UART pins and baud rate
   reaction(startup) {=
-    gpio_set_function(28, GPIO_FUNC_UART);  // GP28 = TX -> HM-10 RX
-    gpio_set_function(29, GPIO_FUNC_UART);  // GP29 = RX <- HM-10 TX
+    gpio_set_function(28, GPIO_FUNC_UART);  // GP28 = TX -> ESP32 RX
+    gpio_set_function(29, GPIO_FUNC_UART);  // GP29 = RX <- ESP32 TX
     uart_init(uart0, 9600);
   =}
 
-  //Checks to see if there is a command
+  // Checks to see if there is a command
   reaction(poll) -> cmd {=
     if (uart_is_readable(uart0)) {
       lf_set(cmd, uart_getc(uart0));
