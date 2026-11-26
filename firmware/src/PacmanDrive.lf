@@ -101,15 +101,21 @@ reactor Robot {
   state currentDirection: char = 'w';
   state lineDetected: bool = true;
   state turnDirection: char = ' ';
+  state stopped: bool = false;
 
   reaction(t) -> line.trigger {=
     lf_set(line.trigger, true);
   =}
 
-    // Changes the robot's speed depending on the command
-    reaction(cmd) {=
-      self->latestCommand = cmd->value;
+  reaction(cmd) {=
+    self->latestCommand = cmd->value;
+    self->stopped = false;
+
+    printf("Command: %c | Current direction: %c\n",
+           self->latestCommand,
+           self->currentDirection);
   =}
+
   initial mode CALIBRATING {
     timer end_calibration(10 s)
   
@@ -128,15 +134,17 @@ reactor Robot {
 
   mode DRIVING {
 
-    reaction(line.reflect) -> reset(TURNING), reset(STOPPED), motor.left_power, motor.right_power {=
+    reaction(line.reflect) -> reset(TURNING), motor.left_power, motor.right_power {=
+
+      if (self->stopped) {
+        return;
+      }
 
       // First determine whether the robot can currently see the line.
       self->lineDetected =
-          (line.reflect->value[0] > THRESHOLD_BLACK) ||
           (line.reflect->value[1] > THRESHOLD_BLACK) ||
           (line.reflect->value[2] > THRESHOLD_BLACK) ||
-          (line.reflect->value[3] > THRESHOLD_BLACK) ||
-          (line.reflect->value[4] > THRESHOLD_BLACK);
+          (line.reflect->value[3] > THRESHOLD_BLACK);
 
       bool pathAvailable = false;
 
@@ -145,9 +153,7 @@ reactor Robot {
 
         case 'w':
           switch (self->latestCommand) {
-            case 'w': // Straight
-              pathAvailable = self->lineDetected;
-              break;
+
 
             case 'a': // Left
               pathAvailable = left_turn_possible(line.reflect->value);
@@ -180,9 +186,6 @@ reactor Robot {
 
         case 'd':
           switch (self->latestCommand) {
-            case 'd': // Straight
-              pathAvailable = self->lineDetected;
-              break;
 
             case 's': // Left
               pathAvailable = left_turn_possible(line.reflect->value);
@@ -215,9 +218,6 @@ reactor Robot {
 
         case 's':
           switch (self->latestCommand) {
-            case 's': // Straight
-              pathAvailable = self->lineDetected;
-              break;
 
             case 'd': // Left
               pathAvailable = left_turn_possible(line.reflect->value);
@@ -250,9 +250,7 @@ reactor Robot {
 
         case 'a':
           switch (self->latestCommand) {
-            case 'a': // Straight
-              pathAvailable = self->lineDetected;
-              break;
+
 
             case 'w': // Left
               pathAvailable = left_turn_possible(line.reflect->value);
@@ -289,7 +287,7 @@ reactor Robot {
       if (!self->lineDetected && !pathAvailable) {
         lf_set(motor.left_power, 0.0f);
         lf_set(motor.right_power, 0.0f);
-        lf_set_mode(STOPPED);
+        self->stopped = true;
         return;
       }
 
@@ -308,33 +306,37 @@ reactor Robot {
 
   mode TURNING {
     reaction(reset) -> clear, motor.left_power, motor.right_power {=
+      printf("ENTERING TURNING: turnDirection=%c, currentDirection=%c\n",
+             self->turnDirection, self->currentDirection);
+  
       switch (self->turnDirection) {
-        case 'a': // Turn left
+        case 'a':
           self->leftPower = -0.1f;
           self->rightPower = 0.1f;
           lf_schedule(clear, SEC(0.55));
           break;
-
-        case 'd': // Turn right
+  
+        case 'd':
           self->leftPower = 0.1f;
           self->rightPower = -0.1f;
           lf_schedule(clear, SEC(0.55));
           break;
-
-        case 'u': // U-turn
+  
+        case 'u':
           self->leftPower = -0.1f;
           self->rightPower = 0.1f;
           lf_schedule(clear, SEC(1.1));
           break;
       }
-
+  
       lf_set(motor.left_power, self->leftPower);
       lf_set(motor.right_power, self->rightPower);
     =}
+  
+    reaction(clear) -> reset(MOVE_FORWARD) {=
 
-    reaction(clear) -> reset(DRIVING) {=
-      self->leftPower = 0.1f;
-      self->rightPower = 0.1f;
+      printf("TURN FINISHED: turnDirection=%c, old direction=%c\n",
+            self->turnDirection, self->currentDirection);
 
       switch (self->turnDirection) {
         case 'a':
@@ -365,14 +367,109 @@ reactor Robot {
           break;
       }
 
-      lf_set_mode(DRIVING);
-    =}
-}
+      printf("NEW DIRECTION: %c\n", self->currentDirection);
 
-  mode STOPPED {
-    reaction(cmd) -> reset(DRIVING) {=
-        lf_set_mode(DRIVING);
-    =}
+      lf_set_mode(MOVE_FORWARD);
+  =}
+    // reaction(clear) -> reset(MOVE_FORWARD) {=
+    //   printf("TURN FINISHED: turnDirection=%c, old direction=%c\n",
+    //          self->turnDirection, self->currentDirection);
+  
+    //   // Keep your existing direction-update switch here.
+  
+    //   printf("NEW DIRECTION: %c\n", self->currentDirection);
+  
+    //   lf_set_mode(MOVE_FORWARD);
+    // =}
+  }
+
+//   mode TURNING {
+//     reaction(reset) -> clear, motor.left_power, motor.right_power {=
+//       switch (self->turnDirection) {
+//         case 'a': // Turn left
+//           self->leftPower = -0.1f;
+//           self->rightPower = 0.1f;
+//           lf_schedule(clear, SEC(0.55));
+//           break;
+
+//         case 'd': // Turn right
+//           self->leftPower = 0.1f;
+//           self->rightPower = -0.1f;
+//           lf_schedule(clear, SEC(0.55));
+//           break;
+
+//         case 'u': // U-turn
+//           self->leftPower = -0.1f;
+//           self->rightPower = 0.1f;
+//           lf_schedule(clear, SEC(1.1));
+//           break;
+//       }
+
+//       lf_set(motor.left_power, self->leftPower);
+//       lf_set(motor.right_power, self->rightPower);
+//     =}
+
+//     reaction(clear) -> reset(MOVE_FORWARD) {=
+//       self->leftPower = 0.1f;
+//       self->rightPower = 0.1f;
+
+//       switch (self->turnDirection) {
+//         case 'a':
+//           switch (self->currentDirection) {
+//             case 'w': self->currentDirection = 'a'; break;
+//             case 'd': self->currentDirection = 'w'; break;
+//             case 's': self->currentDirection = 'd'; break;
+//             case 'a': self->currentDirection = 's'; break;
+//           }
+//           break;
+
+//         case 'd':
+//           switch (self->currentDirection) {
+//             case 'w': self->currentDirection = 'd'; break;
+//             case 'd': self->currentDirection = 's'; break;
+//             case 's': self->currentDirection = 'a'; break;
+//             case 'a': self->currentDirection = 'w'; break;
+//           }
+//           break;
+
+//         case 'u':
+//           switch (self->currentDirection) {
+//             case 'w': self->currentDirection = 's'; break;
+//             case 'd': self->currentDirection = 'a'; break;
+//             case 's': self->currentDirection = 'w'; break;
+//             case 'a': self->currentDirection = 'd'; break;
+//           }
+//           break;
+//       }
+
+//       lf_set_mode(MOVE_FORWARD);
+//     =}
+// }
+mode MOVE_FORWARD {
+  reaction(reset) -> clear, motor.left_power, motor.right_power {=
+    self->leftPower = 0.1f;
+    self->rightPower = 0.1f;
+
+    lf_set(motor.left_power, self->leftPower);
+    lf_set(motor.right_power, self->rightPower);
+
+    lf_schedule(clear, SEC(0.2));
+  =}
+
+  reaction(line.reflect) -> motor.left_power, motor.right_power {=
+    float correction = compute_pd(line.reflect->value, self->err_prev);
+    self->err_prev = _compute_err(line.reflect->value);
+
+    self->leftPower = _clamp(self->leftPower + correction);
+    self->rightPower = _clamp(self->rightPower - correction);
+
+    lf_set(motor.left_power, self->leftPower);
+    lf_set(motor.right_power, self->rightPower);
+  =}
+
+  reaction(clear) -> reset(DRIVING) {=
+    lf_set_mode(DRIVING);
+  =}
 }
 }
 
