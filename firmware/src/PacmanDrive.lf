@@ -1,4 +1,1049 @@
 
+// target C {
+//   platform: {
+//     name: "rp2040",
+//     board: "pololu_3pi_2040_robot"
+//   },
+//   single-threaded: true
+// }
+
+// import Display from "lib/Display.lf"
+// import Motors from "lib/Motors.lf"
+// import Line from "lib/Line.lf"
+
+// preamble {=
+//   #include <stdio.h>
+//   #include "hardware/uart.h"
+//   #include "hardware/gpio.h"
+// =}
+
+// reactor Robot {
+//   preamble {=
+//     #include <stdbool.h>
+//     #include <stdint.h>
+//     #include <math.h>
+//     #define MIN_POWER 0.01f
+//     #define MAX_POWER 0.20f
+//     #define NUM_IR_SENSORS 5
+//     #define THRESHOLD_BLACK 200
+
+//     #define K_P (0.02f / 2.0f)
+//     #define K_D (K_P * 12)
+
+//     float _clamp(float v) {
+//       return fminf(MAX_POWER, fmaxf(MIN_POWER, v));
+//     }
+
+//     float _weighted_sum(uint16_t *inputs, float *weights, int n) {
+//       float sum = 0.0f;
+//       for (int i = 0; i < n; i++) {
+//         sum += ((float)inputs[i] * weights[i]);
+//       }
+//       return sum;
+//     }
+
+//     float _compute_err(uint16_t *ir_vals) {
+//       float weights_biased[] = {-2.0f, -1.0f, 0.0f, 1.0f, 2.0f};
+//       float weights_equal[] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+
+//       return _weighted_sum(ir_vals, weights_biased, NUM_IR_SENSORS) /
+//         (_weighted_sum(ir_vals, weights_equal, NUM_IR_SENSORS) + 1);
+//     }
+
+//     float compute_pd(uint16_t *ir_vals, float err_prev) {
+//       float err_curr = _compute_err(ir_vals);
+//       float P = K_P * err_curr;
+//       float D = K_D * (err_curr - err_prev);
+//       return P + D;
+//     }
+
+//     bool left_turn_possible(uint16_t *ir_vals) {
+//       return ir_vals[0] > THRESHOLD_BLACK;
+//     }
+
+//     bool right_turn_possible(uint16_t *ir_vals) {
+//       return ir_vals[4] > THRESHOLD_BLACK;
+//     }
+//   =}
+
+//   motor = new Motors()
+//   line = new Line()
+//   disp = new Display()
+//   logical action clear
+
+//   timer time_display(0, 1 s)
+
+//   input cmd: char
+//   state count: int = 0
+
+//   // Initialize motors
+//   reaction(startup) -> motor.left_power, motor.right_power {=
+//     lf_set(motor.left_power, 0.0f);
+//     lf_set(motor.right_power, 0.0f);
+//   =}
+
+//   // Update elapsed time
+//   reaction(time_display) -> disp.line0 {=
+//     static char buf[17];
+//     snprintf(buf, 17, "time:%8d s", self->count);
+//     lf_set(disp.line0, buf);
+//     self->count++;
+//   =}
+
+//   timer t(0, 20 ms)
+
+//   state leftPower: float = 0.1
+//   state rightPower: float = 0.1
+
+//   state err_prev: float = 0.0
+
+//   state latestCommand: char = 'w';
+//   state currentDirection: char = 'w';
+//   state lineDetected: bool = true;
+//   state turnDirection: char = ' ';
+//   state stopped: bool = false;
+
+//   reaction(t) -> line.trigger {=
+//     lf_set(line.trigger, true);
+//   =}
+
+//   reaction(cmd) {=
+//     self->latestCommand = cmd->value;
+//     self->stopped = false;
+
+//     printf("Command: %c | Current direction: %c\n",
+//            self->latestCommand,
+//            self->currentDirection);
+//   =}
+
+//   initial mode CALIBRATING {
+//     timer end_calibration(10 s)
+  
+//     reaction(startup) -> line.calibrate, disp.line0 {=
+//       lf_set(line.calibrate, true);
+//       lf_set(disp.line0, "CALIBRATING");
+//     =}
+  
+//     reaction(end_calibration) -> reset(DRIVING), line.calibrate, disp.line0 {=
+//       lf_set(line.calibrate, false);
+//       lf_set(disp.line0, "Starting...");
+//       lf_set_mode(DRIVING);
+//     =}
+//   }
+
+
+//   mode DRIVING {
+
+//     reaction(line.reflect) -> reset(TURNING), motor.left_power, motor.right_power {=
+
+//       if (self->stopped) {
+//         return;
+//       }
+
+//       // First determine whether the robot can currently see the line.
+//       self->lineDetected =
+//         (line.reflect->value[0] > THRESHOLD_BLACK) ||
+//         (line.reflect->value[1] > THRESHOLD_BLACK) ||
+//         (line.reflect->value[2] > THRESHOLD_BLACK) ||
+//         (line.reflect->value[3] > THRESHOLD_BLACK) ||
+//         (line.reflect->value[4] > THRESHOLD_BLACK);
+
+//       printf("\n--- DRIVING ---\n");
+//       printf("Current direction: %c | Requested direction: %c\n",
+//              self->currentDirection, self->latestCommand);
+//       printf("Sensors: [%u, %u, %u, %u, %u]\n",
+//              line.reflect->value[0],
+//              line.reflect->value[1],
+//              line.reflect->value[2],
+//              line.reflect->value[3],
+//              line.reflect->value[4]);
+//       printf("Line detected: %d\n", self->lineDetected);
+
+//       bool pathAvailable = false;
+
+//       // Compare the direction we're facing with the requested direction.
+//       switch (self->currentDirection) {
+
+//         case 'w':
+//           switch (self->latestCommand) {
+
+//             case 'a': // Left
+//               pathAvailable = left_turn_possible(line.reflect->value);
+//               printf("Checking LEFT path: sensor[0] = %u, available = %d\n",
+//                      line.reflect->value[0], pathAvailable);
+//               if (pathAvailable) {
+//                 self->turnDirection = 'a';
+//                 printf("LEFT PATH DETECTED. Starting left turn.\n");
+//                 lf_set_mode(TURNING);
+//                 return;
+//               }
+//               break;
+
+//             case 'd': // Right
+//               pathAvailable = right_turn_possible(line.reflect->value);
+//               printf("Checking RIGHT path: sensor[4] = %u, available = %d\n",
+//                      line.reflect->value[4], pathAvailable);
+//               if (pathAvailable) {
+//                 self->turnDirection = 'd';
+//                 printf("RIGHT PATH DETECTED. Starting right turn.\n");
+//                 lf_set_mode(TURNING);
+//                 return;
+//               }
+//               break;
+
+//             case 's': // U-turn
+//               pathAvailable = self->lineDetected;
+//               printf("Checking U-turn path: available = %d\n", pathAvailable);
+//               if (pathAvailable) {
+//                 self->turnDirection = 'u';
+//                 printf("U-TURN PATH DETECTED. Starting U-turn.\n");
+//                 lf_set_mode(TURNING);
+//                 return;
+//               }
+//               break;
+//           }
+//           break;
+
+//         case 'd':
+//           switch (self->latestCommand) {
+
+//             case 'w': // Left
+//               pathAvailable = left_turn_possible(line.reflect->value);
+//               printf("Checking LEFT path: sensor[0] = %u, available = %d\n",
+//                      line.reflect->value[0], pathAvailable);
+//               if (pathAvailable) {
+//                 self->turnDirection = 'a';
+//                 printf("LEFT PATH DETECTED. Starting left turn.\n");
+//                 lf_set_mode(TURNING);
+//                 return;
+//               }
+//               break;
+
+//             case 's': // Right
+//               pathAvailable = right_turn_possible(line.reflect->value);
+//               printf("Checking RIGHT path: sensor[4] = %u, available = %d\n",
+//                      line.reflect->value[4], pathAvailable);
+//               if (pathAvailable) {
+//                 self->turnDirection = 'd';
+//                 printf("RIGHT PATH DETECTED. Starting right turn.\n");
+//                 lf_set_mode(TURNING);
+//                 return;
+//               }
+//               break;
+
+//             case 'a': // U-turn
+//               pathAvailable = self->lineDetected;
+//               printf("Checking U-turn path: available = %d\n", pathAvailable);
+//               if (pathAvailable) {
+//                 self->turnDirection = 'u';
+//                 printf("U-TURN PATH DETECTED. Starting U-turn.\n");
+//                 lf_set_mode(TURNING);
+//                 return;
+//               }
+//               break;
+//           }
+//           break;
+
+//         case 's':
+//           switch (self->latestCommand) {
+
+//             case 'd': // Left
+//               pathAvailable = left_turn_possible(line.reflect->value);
+//               printf("Checking LEFT path: sensor[0] = %u, available = %d\n",
+//                      line.reflect->value[0], pathAvailable);
+//               if (pathAvailable) {
+//                 self->turnDirection = 'a';
+//                 printf("LEFT PATH DETECTED. Starting left turn.\n");
+//                 lf_set_mode(TURNING);
+//                 return;
+//               }
+//               break;
+
+//             case 'a': // Right
+//               pathAvailable = right_turn_possible(line.reflect->value);
+//               printf("Checking RIGHT path: sensor[4] = %u, available = %d\n",
+//                      line.reflect->value[4], pathAvailable);
+//               if (pathAvailable) {
+//                 self->turnDirection = 'd';
+//                 printf("RIGHT PATH DETECTED. Starting right turn.\n");
+//                 lf_set_mode(TURNING);
+//                 return;
+//               }
+//               break;
+
+//             case 'w': // U-turn
+//               pathAvailable = self->lineDetected;
+//               printf("Checking U-turn path: available = %d\n", pathAvailable);
+//               if (pathAvailable) {
+//                 self->turnDirection = 'u';
+//                 printf("U-TURN PATH DETECTED. Starting U-turn.\n");
+//                 lf_set_mode(TURNING);
+//                 return;
+//               }
+//               break;
+//           }
+//           break;
+
+//         case 'a':
+//           switch (self->latestCommand) {
+
+//             case 's': // Left
+//               pathAvailable = left_turn_possible(line.reflect->value);
+//               printf("Checking LEFT path: sensor[0] = %u, available = %d\n",
+//                      line.reflect->value[0], pathAvailable);
+//               if (pathAvailable) {
+//                 self->turnDirection = 'a';
+//                 printf("LEFT PATH DETECTED. Starting left turn.\n");
+//                 lf_set_mode(TURNING);
+//                 return;
+//               }
+//               break;
+
+//             case 'w': // Right
+//               pathAvailable = right_turn_possible(line.reflect->value);
+//               printf("Checking RIGHT path: sensor[4] = %u, available = %d\n",
+//                      line.reflect->value[4], pathAvailable);
+//               if (pathAvailable) {
+//                 self->turnDirection = 'd';
+//                 printf("RIGHT PATH DETECTED. Starting right turn.\n");
+//                 lf_set_mode(TURNING);
+//                 return;
+//               }
+//               break;
+
+//             case 'd': // U-turn
+//               pathAvailable = self->lineDetected;
+//               printf("Checking U-turn path: available = %d\n", pathAvailable);
+//               if (pathAvailable) {
+//                 self->turnDirection = 'u';
+//                 printf("U-TURN PATH DETECTED. Starting U-turn.\n");
+//                 lf_set_mode(TURNING);
+//                 return;
+//               }
+//               break;
+//           }
+//           break;
+//       }
+
+//       // If the line has disappeared and the requested path isn't available,
+//       // stop instead of continuing to drive blindly.
+//       if (!self->lineDetected && !pathAvailable) {
+//         printf("NO LINE AND NO PATH. STOPPING.\n");
+//         lf_set(motor.left_power, 0.0f);
+//         lf_set(motor.right_power, 0.0f);
+//         self->stopped = true;
+//         return;
+//       }
+
+//       // No turn is ready yet, so keep following the line.
+//       float correction = compute_pd(line.reflect->value, self->err_prev);
+//       self->err_prev = _compute_err(line.reflect->value);
+
+//       self->leftPower = _clamp(self->leftPower + correction);
+//       self->rightPower = _clamp(self->rightPower - correction);
+
+//       lf_set(motor.left_power, self->leftPower);
+//       lf_set(motor.right_power, self->rightPower);
+
+//     =}
+//   }
+
+//   mode TURNING {
+//     reaction(reset) -> clear, motor.left_power, motor.right_power {=
+//       printf("ENTERING TURNING: turnDirection=%c, currentDirection=%c\n",
+//              self->turnDirection, self->currentDirection);
+  
+//       switch (self->turnDirection) {
+//         case 'a':
+//           self->leftPower = -0.1f;
+//           self->rightPower = 0.1f;
+//           lf_schedule(clear, SEC(0.55));
+//           break;
+  
+//         case 'd':
+//           self->leftPower = 0.1f;
+//           self->rightPower = -0.1f;
+//           lf_schedule(clear, SEC(0.55));
+//           break;
+  
+//         case 'u':
+//           self->leftPower = -0.1f;
+//           self->rightPower = 0.1f;
+//           lf_schedule(clear, SEC(1.1));
+//           break;
+//       }
+  
+//       lf_set(motor.left_power, self->leftPower);
+//       lf_set(motor.right_power, self->rightPower);
+//     =}
+  
+//     reaction(clear) -> reset(MOVE_FORWARD) {=
+
+//       printf("TURN FINISHED: turnDirection=%c, old direction=%c\n",
+//             self->turnDirection, self->currentDirection);
+
+//       switch (self->turnDirection) {
+//         case 'a':
+//           switch (self->currentDirection) {
+//             case 'w': self->currentDirection = 'a'; break;
+//             case 'd': self->currentDirection = 'w'; break;
+//             case 's': self->currentDirection = 'd'; break;
+//             case 'a': self->currentDirection = 's'; break;
+//           }
+//           break;
+
+//         case 'd':
+//           switch (self->currentDirection) {
+//             case 'w': self->currentDirection = 'd'; break;
+//             case 'd': self->currentDirection = 's'; break;
+//             case 's': self->currentDirection = 'a'; break;
+//             case 'a': self->currentDirection = 'w'; break;
+//           }
+//           break;
+
+//         case 'u':
+//           switch (self->currentDirection) {
+//             case 'w': self->currentDirection = 's'; break;
+//             case 'd': self->currentDirection = 'a'; break;
+//             case 's': self->currentDirection = 'w'; break;
+//             case 'a': self->currentDirection = 'd'; break;
+//           }
+//           break;
+//       }
+
+//       printf("NEW DIRECTION: %c\n", self->currentDirection);
+
+//       self->turnDirection = ' ';
+//       lf_set_mode(MOVE_FORWARD);
+//   =}
+//     // reaction(clear) -> reset(MOVE_FORWARD) {=
+//     //   printf("TURN FINISHED: turnDirection=%c, old direction=%c\n",
+//     //          self->turnDirection, self->currentDirection);
+  
+//     //   // Keep your existing direction-update switch here.
+  
+//     //   printf("NEW DIRECTION: %c\n", self->currentDirection);
+  
+//     //   lf_set_mode(MOVE_FORWARD);
+//     // =}
+//   }
+
+// //   mode TURNING {
+// //     reaction(reset) -> clear, motor.left_power, motor.right_power {=
+// //       switch (self->turnDirection) {
+// //         case 'a': // Turn left
+// //           self->leftPower = -0.1f;
+// //           self->rightPower = 0.1f;
+// //           lf_schedule(clear, SEC(0.55));
+// //           break;
+
+// //         case 'd': // Turn right
+// //           self->leftPower = 0.1f;
+// //           self->rightPower = -0.1f;
+// //           lf_schedule(clear, SEC(0.55));
+// //           break;
+
+// //         case 'u': // U-turn
+// //           self->leftPower = -0.1f;
+// //           self->rightPower = 0.1f;
+// //           lf_schedule(clear, SEC(1.1));
+// //           break;
+// //       }
+
+// //       lf_set(motor.left_power, self->leftPower);
+// //       lf_set(motor.right_power, self->rightPower);
+// //     =}
+
+// //     reaction(clear) -> reset(MOVE_FORWARD) {=
+// //       self->leftPower = 0.1f;
+// //       self->rightPower = 0.1f;
+
+// //       switch (self->turnDirection) {
+// //         case 'a':
+// //           switch (self->currentDirection) {
+// //             case 'w': self->currentDirection = 'a'; break;
+// //             case 'd': self->currentDirection = 'w'; break;
+// //             case 's': self->currentDirection = 'd'; break;
+// //             case 'a': self->currentDirection = 's'; break;
+// //           }
+// //           break;
+
+// //         case 'd':
+// //           switch (self->currentDirection) {
+// //             case 'w': self->currentDirection = 'd'; break;
+// //             case 'd': self->currentDirection = 's'; break;
+// //             case 's': self->currentDirection = 'a'; break;
+// //             case 'a': self->currentDirection = 'w'; break;
+// //           }
+// //           break;
+
+// //         case 'u':
+// //           switch (self->currentDirection) {
+// //             case 'w': self->currentDirection = 's'; break;
+// //             case 'd': self->currentDirection = 'a'; break;
+// //             case 's': self->currentDirection = 'w'; break;
+// //             case 'a': self->currentDirection = 'd'; break;
+// //           }
+// //           break;
+// //       }
+
+// //       lf_set_mode(MOVE_FORWARD);
+// //     =}
+// // }
+// mode MOVE_FORWARD {
+//   reaction(reset) -> clear, motor.left_power, motor.right_power {=
+//     self->leftPower = 0.1f;
+//     self->rightPower = 0.1f;
+
+//     lf_set(motor.left_power, self->leftPower);
+//     lf_set(motor.right_power, self->rightPower);
+
+//     lf_schedule(clear, SEC(0.2));
+//   =}
+
+//   reaction(line.reflect) -> motor.left_power, motor.right_power {=
+//     float correction = compute_pd(line.reflect->value, self->err_prev);
+//     self->err_prev = _compute_err(line.reflect->value);
+
+//     self->leftPower = _clamp(self->leftPower + correction);
+//     self->rightPower = _clamp(self->rightPower - correction);
+
+//     lf_set(motor.left_power, self->leftPower);
+//     lf_set(motor.right_power, self->rightPower);
+//   =}
+
+// reaction(clear) -> reset(TURNING), reset(DRIVING){=
+//   if (self->turnDirection != ' ') {
+//     // A turn is waiting to happen.
+//     lf_set_mode(TURNING);
+//   } else {
+//     // The turn is already complete.
+//     lf_set_mode(DRIVING);
+//   }
+// =}
+// }
+// }
+
+
+
+// reactor Bluetooth {
+//   output cmd: char
+//   timer poll(0, 10 ms)
+
+//   // Sets UART pins and baud rate
+//   reaction(startup) {=
+//     gpio_set_function(28, GPIO_FUNC_UART);
+//     gpio_set_function(29, GPIO_FUNC_UART);
+//     uart_init(uart0, 9600);
+//   =}
+
+//   // Checks to see if there is a command
+//   reaction(poll) -> cmd {=
+//     if (uart_is_readable(uart0)) {
+//       lf_set(cmd, uart_getc(uart0));
+//     }
+//   =}
+// }
+
+
+// main reactor {
+//   robot = new Robot()
+//   bt = new Bluetooth()
+
+//   bt.cmd -> robot.cmd
+// }
+
+
+
+// target C {
+//     platform: {
+//       name: "rp2040",
+//       board: "pololu_3pi_2040_robot"
+//     },
+//     single-threaded: true
+//   }
+  
+//   import Display from "lib/Display.lf"
+//   import Motors from "lib/Motors.lf"
+//   import Line from "lib/Line.lf"
+  
+//   preamble {=
+//     #include <stdio.h>
+//     #include "hardware/uart.h"
+//     #include "hardware/gpio.h"
+//   =}
+  
+//   reactor Robot {
+//     preamble {=
+//       #include <stdbool.h>
+//       #include <stdint.h>
+//       #include <math.h>
+//       #define MIN_POWER 0.01f
+//       #define MAX_POWER 0.20f
+//       #define NUM_IR_SENSORS 5
+//       #define THRESHOLD_BLACK 200
+  
+//       #define K_P (0.02f / 2.0f)
+//       #define K_D (K_P * 12)
+  
+//       float _clamp(float v) {
+//         return fminf(MAX_POWER, fmaxf(MIN_POWER, v));
+//       }
+  
+//       float _weighted_sum(uint16_t *inputs, float *weights, int n) {
+//         float sum = 0.0f;
+//         for (int i = 0; i < n; i++) {
+//           sum += ((float)inputs[i] * weights[i]);
+//         }
+//         return sum;
+//       }
+  
+//       float _compute_err(uint16_t *ir_vals) {
+//         float weights_biased[] = {-2.0f, -1.0f, 0.0f, 1.0f, 2.0f};
+//         float weights_equal[] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+  
+//         return _weighted_sum(ir_vals, weights_biased, NUM_IR_SENSORS) /
+//           (_weighted_sum(ir_vals, weights_equal, NUM_IR_SENSORS) + 1);
+//       }
+  
+//       float compute_pd(uint16_t *ir_vals, float err_prev) {
+//         float err_curr = _compute_err(ir_vals);
+//         float P = K_P * err_curr;
+//         float D = K_D * (err_curr - err_prev);
+//         return P + D;
+//       }
+  
+//       bool left_turn_possible(uint16_t *ir_vals) {
+//         return ir_vals[0] > THRESHOLD_BLACK;
+//       }
+  
+//       bool right_turn_possible(uint16_t *ir_vals) {
+//         return ir_vals[4] > THRESHOLD_BLACK;
+//       }
+//     =}
+  
+//     motor = new Motors()
+//     line = new Line()
+//     disp = new Display()
+//     logical action clear
+  
+//     timer time_display(0, 1 s)
+  
+//     input cmd: char
+//     state count: int = 0
+  
+//     // Initialize motors
+//     reaction(startup) -> motor.left_power, motor.right_power {=
+//       lf_set(motor.left_power, 0.0f);
+//       lf_set(motor.right_power, 0.0f);
+//     =}
+  
+//     // Update elapsed time
+//     reaction(time_display) -> disp.line0 {=
+//       static char buf[17];
+//       snprintf(buf, 17, "time:%8d s", self->count);
+//       lf_set(disp.line0, buf);
+//       self->count++;
+//     =}
+  
+//     timer t(0, 20 ms)
+  
+//     state leftPower: float = 0.1
+//     state rightPower: float = 0.1
+  
+//     state err_prev: float = 0.0
+  
+//     state latestCommand: char = 'w';
+//     state currentDirection: char = 'w';
+//     state lineDetected: bool = true;
+//     state turnDirection: char = ' ';
+//     state stopped: bool = false;
+  
+//     reaction(t) -> line.trigger {=
+//       lf_set(line.trigger, true);
+//     =}
+  
+//     reaction(cmd) {=
+//       self->latestCommand = cmd->value;
+//       self->stopped = false;
+  
+//       printf("Command: %c | Current direction: %c\n",
+//              self->latestCommand,
+//              self->currentDirection);
+//     =}
+  
+//     initial mode CALIBRATING {
+//       timer end_calibration(10 s)
+  
+//       reaction(startup) -> line.calibrate, disp.line0 {=
+//         lf_set(line.calibrate, true);
+//         lf_set(disp.line0, "CALIBRATING");
+//       =}
+  
+//       reaction(end_calibration) -> reset(DRIVING), line.calibrate, disp.line0 {=
+//         lf_set(line.calibrate, false);
+//         lf_set(disp.line0, "Starting...");
+//         lf_set_mode(DRIVING);
+//       =}
+//     }
+  
+//     mode DRIVING {
+  
+//       // CHANGED: the effect is now reset(MOVE_FORWARD) instead of reset(TURNING),
+//       // and every lf_set_mode(TURNING) below is now lf_set_mode(MOVE_FORWARD).
+//       // turnDirection is still set here, and it is what MOVE_FORWARD checks later.
+//       reaction(line.reflect) -> reset(MOVE_FORWARD), motor.left_power, motor.right_power {=
+  
+//         if (self->stopped) {
+//           return;
+//         }
+  
+//         // First determine whether the robot can currently see the line.
+//         self->lineDetected =
+//           (line.reflect->value[0] > THRESHOLD_BLACK) ||
+//           (line.reflect->value[1] > THRESHOLD_BLACK) ||
+//           (line.reflect->value[2] > THRESHOLD_BLACK) ||
+//           (line.reflect->value[3] > THRESHOLD_BLACK) ||
+//           (line.reflect->value[4] > THRESHOLD_BLACK);
+  
+//         printf("\n--- DRIVING ---\n");
+//         printf("Current direction: %c | Requested direction: %c\n",
+//                self->currentDirection, self->latestCommand);
+//         printf("Sensors: [%u, %u, %u, %u, %u]\n",
+//                line.reflect->value[0],
+//                line.reflect->value[1],
+//                line.reflect->value[2],
+//                line.reflect->value[3],
+//                line.reflect->value[4]);
+//         printf("Line detected: %d\n", self->lineDetected);
+  
+//         bool pathAvailable = false;
+  
+//         // Compare the direction we're facing with the requested direction.
+//         switch (self->currentDirection) {
+  
+//           case 'w':
+//             switch (self->latestCommand) {
+  
+//               case 'a': // Left
+//                 pathAvailable = left_turn_possible(line.reflect->value);
+//                 printf("Checking LEFT path: sensor[0] = %u, available = %d\n",
+//                        line.reflect->value[0], pathAvailable);
+//                 if (pathAvailable) {
+//                   self->turnDirection = 'a';
+//                   printf("LEFT PATH DETECTED. Moving forward before left turn.\n");
+//                   lf_set_mode(MOVE_FORWARD);
+//                   return;
+//                 }
+//                 break;
+  
+//               case 'd': // Right
+//                 pathAvailable = right_turn_possible(line.reflect->value);
+//                 printf("Checking RIGHT path: sensor[4] = %u, available = %d\n",
+//                        line.reflect->value[4], pathAvailable);
+//                 if (pathAvailable) {
+//                   self->turnDirection = 'd';
+//                   printf("RIGHT PATH DETECTED. Moving forward before right turn.\n");
+//                   lf_set_mode(MOVE_FORWARD);
+//                   return;
+//                 }
+//                 break;
+  
+//               case 's': // U-turn
+//                 pathAvailable = self->lineDetected;
+//                 printf("Checking U-turn path: available = %d\n", pathAvailable);
+//                 if (pathAvailable) {
+//                   self->turnDirection = 'u';
+//                   printf("U-TURN PATH DETECTED. Moving forward before U-turn.\n");
+//                   lf_set_mode(MOVE_FORWARD);
+//                   return;
+//                 }
+//                 break;
+//             }
+//             break;
+  
+//           case 'd':
+//             switch (self->latestCommand) {
+  
+//               case 'w': // Left
+//                 pathAvailable = left_turn_possible(line.reflect->value);
+//                 printf("Checking LEFT path: sensor[0] = %u, available = %d\n",
+//                        line.reflect->value[0], pathAvailable);
+//                 if (pathAvailable) {
+//                   self->turnDirection = 'a';
+//                   printf("LEFT PATH DETECTED. Moving forward before left turn.\n");
+//                   lf_set_mode(MOVE_FORWARD);
+//                   return;
+//                 }
+//                 break;
+  
+//               case 's': // Right
+//                 pathAvailable = right_turn_possible(line.reflect->value);
+//                 printf("Checking RIGHT path: sensor[4] = %u, available = %d\n",
+//                        line.reflect->value[4], pathAvailable);
+//                 if (pathAvailable) {
+//                   self->turnDirection = 'd';
+//                   printf("RIGHT PATH DETECTED. Moving forward before right turn.\n");
+//                   lf_set_mode(MOVE_FORWARD);
+//                   return;
+//                 }
+//                 break;
+  
+//               case 'a': // U-turn
+//                 pathAvailable = self->lineDetected;
+//                 printf("Checking U-turn path: available = %d\n", pathAvailable);
+//                 if (pathAvailable) {
+//                   self->turnDirection = 'u';
+//                   printf("U-TURN PATH DETECTED. Moving forward before U-turn.\n");
+//                   lf_set_mode(MOVE_FORWARD);
+//                   return;
+//                 }
+//                 break;
+//             }
+//             break;
+  
+//           case 's':
+//             switch (self->latestCommand) {
+  
+//               case 'd': // Left
+//                 pathAvailable = left_turn_possible(line.reflect->value);
+//                 printf("Checking LEFT path: sensor[0] = %u, available = %d\n",
+//                        line.reflect->value[0], pathAvailable);
+//                 if (pathAvailable) {
+//                   self->turnDirection = 'a';
+//                   printf("LEFT PATH DETECTED. Moving forward before left turn.\n");
+//                   lf_set_mode(MOVE_FORWARD);
+//                   return;
+//                 }
+//                 break;
+  
+//               case 'a': // Right
+//                 pathAvailable = right_turn_possible(line.reflect->value);
+//                 printf("Checking RIGHT path: sensor[4] = %u, available = %d\n",
+//                        line.reflect->value[4], pathAvailable);
+//                 if (pathAvailable) {
+//                   self->turnDirection = 'd';
+//                   printf("RIGHT PATH DETECTED. Moving forward before right turn.\n");
+//                   lf_set_mode(MOVE_FORWARD);
+//                   return;
+//                 }
+//                 break;
+  
+//               case 'w': // U-turn
+//                 pathAvailable = self->lineDetected;
+//                 printf("Checking U-turn path: available = %d\n", pathAvailable);
+//                 if (pathAvailable) {
+//                   self->turnDirection = 'u';
+//                   printf("U-TURN PATH DETECTED. Moving forward before U-turn.\n");
+//                   lf_set_mode(MOVE_FORWARD);
+//                   return;
+//                 }
+//                 break;
+//             }
+//             break;
+  
+//           case 'a':
+//             switch (self->latestCommand) {
+  
+//               case 's': // Left
+//                 pathAvailable = left_turn_possible(line.reflect->value);
+//                 printf("Checking LEFT path: sensor[0] = %u, available = %d\n",
+//                        line.reflect->value[0], pathAvailable);
+//                 if (pathAvailable) {
+//                   self->turnDirection = 'a';
+//                   printf("LEFT PATH DETECTED. Moving forward before left turn.\n");
+//                   lf_set_mode(MOVE_FORWARD);
+//                   return;
+//                 }
+//                 break;
+  
+//               case 'w': // Right
+//                 pathAvailable = right_turn_possible(line.reflect->value);
+//                 printf("Checking RIGHT path: sensor[4] = %u, available = %d\n",
+//                        line.reflect->value[4], pathAvailable);
+//                 if (pathAvailable) {
+//                   self->turnDirection = 'd';
+//                   printf("RIGHT PATH DETECTED. Moving forward before right turn.\n");
+//                   lf_set_mode(MOVE_FORWARD);
+//                   return;
+//                 }
+//                 break;
+  
+//               case 'd': // U-turn
+//                 pathAvailable = self->lineDetected;
+//                 printf("Checking U-turn path: available = %d\n", pathAvailable);
+//                 if (pathAvailable) {
+//                   self->turnDirection = 'u';
+//                   printf("U-TURN PATH DETECTED. Moving forward before U-turn.\n");
+//                   lf_set_mode(MOVE_FORWARD);
+//                   return;
+//                 }
+//                 break;
+//             }
+//             break;
+//         }
+  
+//         // If the line has disappeared and the requested path isn't available,
+//         // stop instead of continuing to drive blindly.
+//         if (!self->lineDetected && !pathAvailable) {
+//           printf("NO LINE AND NO PATH. STOPPING.\n");
+//           lf_set(motor.left_power, 0.0f);
+//           lf_set(motor.right_power, 0.0f);
+//           self->stopped = true;
+//           return;
+//         }
+  
+//         // No turn is ready yet, so keep following the line.
+//         float correction = compute_pd(line.reflect->value, self->err_prev);
+//         self->err_prev = _compute_err(line.reflect->value);
+  
+//         self->leftPower = _clamp(self->leftPower + correction);
+//         self->rightPower = _clamp(self->rightPower - correction);
+  
+//         lf_set(motor.left_power, self->leftPower);
+//         lf_set(motor.right_power, self->rightPower);
+//       =}
+  
+//       // RESTORED from the original working code: every time DRIVING is (re)entered,
+//       // start from the symmetric 0.1 / 0.1 power.
+//       reaction(reset) -> motor.left_power, motor.right_power {=
+//         self->leftPower = self->rightPower = 0.1f;
+//         lf_set(motor.left_power, self->leftPower);
+//         lf_set(motor.right_power, self->rightPower);
+//       =}
+//     }
+  
+//     mode MOVE_FORWARD {
+//       // Reaction order restored to match the original working code.
+//       reaction(line.reflect) -> motor.left_power, motor.right_power {=
+//         float correction = compute_pd(line.reflect->value, self->err_prev);
+//         self->err_prev = _compute_err(line.reflect->value);
+  
+//         self->leftPower = _clamp(self->leftPower + correction);
+//         self->rightPower = _clamp(self->rightPower - correction);
+  
+//         lf_set(motor.left_power, self->leftPower);
+//         lf_set(motor.right_power, self->rightPower);
+//       =}
+  
+//       reaction(clear) -> reset(TURNING), reset(DRIVING) {=
+//         if (self->turnDirection != ' ') {
+//           // A turn is waiting to happen (this was the pre-turn forward step).
+//           lf_set_mode(TURNING);
+//         } else {
+//           // The turn is already complete (this was the post-turn forward step).
+//           lf_set_mode(DRIVING);
+//         }
+//       =}
+  
+//       reaction(reset) -> clear, motor.left_power, motor.right_power {=
+//         self->leftPower = 0.1f;
+//         self->rightPower = 0.1f;
+  
+//         lf_set(motor.left_power, self->leftPower);
+//         lf_set(motor.right_power, self->rightPower);
+  
+//         lf_schedule(clear, SEC(0.2));
+//       =}
+//     }
+  
+//     mode TURNING {
+//       reaction(reset) -> clear, motor.left_power, motor.right_power {=
+//         printf("ENTERING TURNING: turnDirection=%c, currentDirection=%c\n",
+//                self->turnDirection, self->currentDirection);
+  
+//         switch (self->turnDirection) {
+//           case 'a':
+//             self->leftPower = -0.1f;
+//             self->rightPower = 0.1f;
+//             lf_schedule(clear, SEC(0.55));
+//             break;
+  
+//           case 'd':
+//             self->leftPower = 0.1f;
+//             self->rightPower = -0.1f;
+//             lf_schedule(clear, SEC(0.55));
+//             break;
+  
+//           case 'u':
+//             self->leftPower = -0.1f;
+//             self->rightPower = 0.1f;
+//             lf_schedule(clear, SEC(1.1));
+//             break;
+//         }
+  
+//         lf_set(motor.left_power, self->leftPower);
+//         lf_set(motor.right_power, self->rightPower);
+//       =}
+  
+//       reaction(clear) -> reset(MOVE_FORWARD) {=
+//         printf("TURN FINISHED: turnDirection=%c, old direction=%c\n",
+//                self->turnDirection, self->currentDirection);
+  
+//         switch (self->turnDirection) {
+//           case 'a':
+//             switch (self->currentDirection) {
+//               case 'w': self->currentDirection = 'a'; break;
+//               case 'd': self->currentDirection = 'w'; break;
+//               case 's': self->currentDirection = 'd'; break;
+//               case 'a': self->currentDirection = 's'; break;
+//             }
+//             break;
+  
+//           case 'd':
+//             switch (self->currentDirection) {
+//               case 'w': self->currentDirection = 'd'; break;
+//               case 'd': self->currentDirection = 's'; break;
+//               case 's': self->currentDirection = 'a'; break;
+//               case 'a': self->currentDirection = 'w'; break;
+//             }
+//             break;
+  
+//           case 'u':
+//             switch (self->currentDirection) {
+//               case 'w': self->currentDirection = 's'; break;
+//               case 'd': self->currentDirection = 'a'; break;
+//               case 's': self->currentDirection = 'w'; break;
+//               case 'a': self->currentDirection = 'd'; break;
+//             }
+//             break;
+//         }
+  
+//         printf("NEW DIRECTION: %c\n", self->currentDirection);
+  
+//         // Clearing turnDirection is what tells MOVE_FORWARD "the turn is done".
+//         self->turnDirection = ' ';
+//         lf_set_mode(MOVE_FORWARD);
+//       =}
+//     }
+//   }
+  
+//   reactor Bluetooth {
+//     output cmd: char
+//     timer poll(0, 10 ms)
+  
+//     // Sets UART pins and baud rate
+//     reaction(startup) {=
+//       gpio_set_function(28, GPIO_FUNC_UART);
+//       gpio_set_function(29, GPIO_FUNC_UART);
+//       uart_init(uart0, 9600);
+//     =}
+  
+//     // Checks to see if there is a command
+//     reaction(poll) -> cmd {=
+//       if (uart_is_readable(uart0)) {
+//         lf_set(cmd, uart_getc(uart0));
+//       }
+//     =}
+//   }
+  
+//   main reactor {
+//     robot = new Robot()
+//     bt = new Bluetooth()
+  
+//     bt.cmd -> robot.cmd
+//   }
+
 target C {
   platform: {
     name: "rp2040",
@@ -27,8 +1072,20 @@ reactor Robot {
     #define NUM_IR_SENSORS 5
     #define THRESHOLD_BLACK 200
 
+    // NEW: speed used to back up after losing the line.
+    #define BACKUP_POWER 0.1f
+
     #define K_P (0.02f / 2.0f)
     #define K_D (K_P * 12)
+
+    // Per-tick debug prints. Keep at 0 while driving: printf goes out over a
+    // slow serial link and blocks the 20 ms control loop while it drains.
+    #define DEBUG_TICK_PRINTS 0
+    #if DEBUG_TICK_PRINTS
+      #define TICK_PRINTF(...) printf(__VA_ARGS__)
+    #else
+      #define TICK_PRINTF(...) ((void)0)
+    #endif
 
     float _clamp(float v) {
       return fminf(MAX_POWER, fmaxf(MIN_POWER, v));
@@ -118,12 +1175,12 @@ reactor Robot {
 
   initial mode CALIBRATING {
     timer end_calibration(10 s)
-  
+
     reaction(startup) -> line.calibrate, disp.line0 {=
       lf_set(line.calibrate, true);
       lf_set(disp.line0, "CALIBRATING");
     =}
-  
+
     reaction(end_calibration) -> reset(DRIVING), line.calibrate, disp.line0 {=
       lf_set(line.calibrate, false);
       lf_set(disp.line0, "Starting...");
@@ -131,20 +1188,43 @@ reactor Robot {
     =}
   }
 
-
   mode DRIVING {
 
-    reaction(line.reflect) -> reset(TURNING), motor.left_power, motor.right_power {=
+    reaction(line.reflect) -> reset(MOVE_FORWARD), motor.left_power, motor.right_power {=
 
+      // First determine whether the robot can currently see the line.
+      // (MOVED up so the stopped check below can use it.)
+      self->lineDetected =
+        (line.reflect->value[0] > THRESHOLD_BLACK) ||
+        (line.reflect->value[1] > THRESHOLD_BLACK) ||
+        (line.reflect->value[2] > THRESHOLD_BLACK) ||
+        (line.reflect->value[3] > THRESHOLD_BLACK) ||
+        (line.reflect->value[4] > THRESHOLD_BLACK);
+
+      // CHANGED: while stopped, back up until the line is under the sensors again,
+      // then hold still. The robot stays put until the next Bluetooth command
+      // arrives (the cmd reaction clears `stopped`).
       if (self->stopped) {
+        if (self->lineDetected) {
+          lf_set(motor.left_power, 0.0f);
+          lf_set(motor.right_power, 0.0f);
+        } else {
+          lf_set(motor.left_power, -BACKUP_POWER);
+          lf_set(motor.right_power, -BACKUP_POWER);
+        }
         return;
       }
 
-      // First determine whether the robot can currently see the line.
-      self->lineDetected =
-          (line.reflect->value[1] > THRESHOLD_BLACK) ||
-          (line.reflect->value[2] > THRESHOLD_BLACK) ||
-          (line.reflect->value[3] > THRESHOLD_BLACK);
+      TICK_PRINTF("\n--- DRIVING ---\n");
+      TICK_PRINTF("Current direction: %c | Requested direction: %c\n",
+                  self->currentDirection, self->latestCommand);
+      TICK_PRINTF("Sensors: [%u, %u, %u, %u, %u]\n",
+                  line.reflect->value[0],
+                  line.reflect->value[1],
+                  line.reflect->value[2],
+                  line.reflect->value[3],
+                  line.reflect->value[4]);
+      TICK_PRINTF("Line detected: %d\n", self->lineDetected);
 
       bool pathAvailable = false;
 
@@ -154,30 +1234,37 @@ reactor Robot {
         case 'w':
           switch (self->latestCommand) {
 
-
             case 'a': // Left
               pathAvailable = left_turn_possible(line.reflect->value);
+              TICK_PRINTF("Checking LEFT path: sensor[0] = %u, available = %d\n",
+                          line.reflect->value[0], pathAvailable);
               if (pathAvailable) {
                 self->turnDirection = 'a';
-                lf_set_mode(TURNING);
+                printf("LEFT PATH DETECTED. Moving forward before left turn.\n");
+                lf_set_mode(MOVE_FORWARD);
                 return;
               }
               break;
 
             case 'd': // Right
               pathAvailable = right_turn_possible(line.reflect->value);
+              TICK_PRINTF("Checking RIGHT path: sensor[4] = %u, available = %d\n",
+                          line.reflect->value[4], pathAvailable);
               if (pathAvailable) {
                 self->turnDirection = 'd';
-                lf_set_mode(TURNING);
+                printf("RIGHT PATH DETECTED. Moving forward before right turn.\n");
+                lf_set_mode(MOVE_FORWARD);
                 return;
               }
               break;
 
             case 's': // U-turn
               pathAvailable = self->lineDetected;
+              TICK_PRINTF("Checking U-turn path: available = %d\n", pathAvailable);
               if (pathAvailable) {
                 self->turnDirection = 'u';
-                lf_set_mode(TURNING);
+                printf("U-TURN PATH DETECTED. Moving forward before U-turn.\n");
+                lf_set_mode(MOVE_FORWARD);
                 return;
               }
               break;
@@ -187,29 +1274,37 @@ reactor Robot {
         case 'd':
           switch (self->latestCommand) {
 
-            case 's': // Left
+            case 'w': // Left
               pathAvailable = left_turn_possible(line.reflect->value);
+              TICK_PRINTF("Checking LEFT path: sensor[0] = %u, available = %d\n",
+                          line.reflect->value[0], pathAvailable);
               if (pathAvailable) {
                 self->turnDirection = 'a';
-                lf_set_mode(TURNING);
+                printf("LEFT PATH DETECTED. Moving forward before left turn.\n");
+                lf_set_mode(MOVE_FORWARD);
                 return;
               }
               break;
 
-            case 'w': // Right
+            case 's': // Right
               pathAvailable = right_turn_possible(line.reflect->value);
+              TICK_PRINTF("Checking RIGHT path: sensor[4] = %u, available = %d\n",
+                          line.reflect->value[4], pathAvailable);
               if (pathAvailable) {
                 self->turnDirection = 'd';
-                lf_set_mode(TURNING);
+                printf("RIGHT PATH DETECTED. Moving forward before right turn.\n");
+                lf_set_mode(MOVE_FORWARD);
                 return;
               }
               break;
 
             case 'a': // U-turn
               pathAvailable = self->lineDetected;
+              TICK_PRINTF("Checking U-turn path: available = %d\n", pathAvailable);
               if (pathAvailable) {
                 self->turnDirection = 'u';
-                lf_set_mode(TURNING);
+                printf("U-TURN PATH DETECTED. Moving forward before U-turn.\n");
+                lf_set_mode(MOVE_FORWARD);
                 return;
               }
               break;
@@ -221,27 +1316,35 @@ reactor Robot {
 
             case 'd': // Left
               pathAvailable = left_turn_possible(line.reflect->value);
+              TICK_PRINTF("Checking LEFT path: sensor[0] = %u, available = %d\n",
+                          line.reflect->value[0], pathAvailable);
               if (pathAvailable) {
                 self->turnDirection = 'a';
-                lf_set_mode(TURNING);
+                printf("LEFT PATH DETECTED. Moving forward before left turn.\n");
+                lf_set_mode(MOVE_FORWARD);
                 return;
               }
               break;
 
             case 'a': // Right
               pathAvailable = right_turn_possible(line.reflect->value);
+              TICK_PRINTF("Checking RIGHT path: sensor[4] = %u, available = %d\n",
+                          line.reflect->value[4], pathAvailable);
               if (pathAvailable) {
                 self->turnDirection = 'd';
-                lf_set_mode(TURNING);
+                printf("RIGHT PATH DETECTED. Moving forward before right turn.\n");
+                lf_set_mode(MOVE_FORWARD);
                 return;
               }
               break;
 
             case 'w': // U-turn
               pathAvailable = self->lineDetected;
+              TICK_PRINTF("Checking U-turn path: available = %d\n", pathAvailable);
               if (pathAvailable) {
                 self->turnDirection = 'u';
-                lf_set_mode(TURNING);
+                printf("U-TURN PATH DETECTED. Moving forward before U-turn.\n");
+                lf_set_mode(MOVE_FORWARD);
                 return;
               }
               break;
@@ -251,30 +1354,37 @@ reactor Robot {
         case 'a':
           switch (self->latestCommand) {
 
-
-            case 'w': // Left
+            case 's': // Left
               pathAvailable = left_turn_possible(line.reflect->value);
+              TICK_PRINTF("Checking LEFT path: sensor[0] = %u, available = %d\n",
+                          line.reflect->value[0], pathAvailable);
               if (pathAvailable) {
                 self->turnDirection = 'a';
-                lf_set_mode(TURNING);
+                printf("LEFT PATH DETECTED. Moving forward before left turn.\n");
+                lf_set_mode(MOVE_FORWARD);
                 return;
               }
               break;
 
-            case 's': // Right
+            case 'w': // Right
               pathAvailable = right_turn_possible(line.reflect->value);
+              TICK_PRINTF("Checking RIGHT path: sensor[4] = %u, available = %d\n",
+                          line.reflect->value[4], pathAvailable);
               if (pathAvailable) {
                 self->turnDirection = 'd';
-                lf_set_mode(TURNING);
+                printf("RIGHT PATH DETECTED. Moving forward before right turn.\n");
+                lf_set_mode(MOVE_FORWARD);
                 return;
               }
               break;
 
             case 'd': // U-turn
               pathAvailable = self->lineDetected;
+              TICK_PRINTF("Checking U-turn path: available = %d\n", pathAvailable);
               if (pathAvailable) {
                 self->turnDirection = 'u';
-                lf_set_mode(TURNING);
+                printf("U-TURN PATH DETECTED. Moving forward before U-turn.\n");
+                lf_set_mode(MOVE_FORWARD);
                 return;
               }
               break;
@@ -282,12 +1392,32 @@ reactor Robot {
           break;
       }
 
-      // If the line has disappeared and the requested path isn't available,
-      // stop instead of continuing to drive blindly.
+      // CHANGED: if the line has disappeared and the requested path isn't available,
+      // back up toward the junction (see the stopped check above) instead of
+      // stopping past it. One print per stop, so it doesn't slow the loop.
       if (!self->lineDetected && !pathAvailable) {
-        lf_set(motor.left_power, 0.0f);
-        lf_set(motor.right_power, 0.0f);
+        printf("NO LINE AND NO PATH. BACKING UP. Sensors: [%u, %u, %u, %u, %u]\n",
+               line.reflect->value[0],
+               line.reflect->value[1],
+               line.reflect->value[2],
+               line.reflect->value[3],
+               line.reflect->value[4]);
+        lf_set(motor.left_power, -BACKUP_POWER);
+        lf_set(motor.right_power, -BACKUP_POWER);
         self->stopped = true;
+        return;
+      }
+
+      // NEW: a branch is under an outer sensor (and the centre sensor is on the line
+      // too) but we are NOT turning into it. Hold straight instead of letting the PD
+      // controller chase the branch. If the requested turn were available, we would
+      // already have returned above.
+      if ((left_turn_possible(line.reflect->value) ||
+           right_turn_possible(line.reflect->value)) &&
+          line.reflect->value[2] > THRESHOLD_BLACK) {
+        self->leftPower = self->rightPower = 0.1f;
+        lf_set(motor.left_power, self->leftPower);
+        lf_set(motor.right_power, self->rightPower);
         return;
       }
 
@@ -300,7 +1430,46 @@ reactor Robot {
 
       lf_set(motor.left_power, self->leftPower);
       lf_set(motor.right_power, self->rightPower);
+    =}
 
+    // Every time DRIVING is (re)entered, start from the symmetric 0.1 / 0.1 power.
+    reaction(reset) -> motor.left_power, motor.right_power {=
+      self->leftPower = self->rightPower = 0.1f;
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+    =}
+  }
+
+  mode MOVE_FORWARD {
+    reaction(line.reflect) -> motor.left_power, motor.right_power {=
+      float correction = compute_pd(line.reflect->value, self->err_prev);
+      self->err_prev = _compute_err(line.reflect->value);
+
+      self->leftPower = _clamp(self->leftPower + correction);
+      self->rightPower = _clamp(self->rightPower - correction);
+
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+    =}
+
+    reaction(clear) -> reset(TURNING), reset(DRIVING) {=
+      if (self->turnDirection != ' ') {
+        // A turn is waiting to happen (this was the pre-turn forward step).
+        lf_set_mode(TURNING);
+      } else {
+        // The turn is already complete (this was the post-turn forward step).
+        lf_set_mode(DRIVING);
+      }
+    =}
+
+    reaction(reset) -> clear, motor.left_power, motor.right_power {=
+      self->leftPower = 0.1f;
+      self->rightPower = 0.1f;
+
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+
+      lf_schedule(clear, SEC(0.2));
     =}
   }
 
@@ -308,35 +1477,34 @@ reactor Robot {
     reaction(reset) -> clear, motor.left_power, motor.right_power {=
       printf("ENTERING TURNING: turnDirection=%c, currentDirection=%c\n",
              self->turnDirection, self->currentDirection);
-  
+
       switch (self->turnDirection) {
         case 'a':
           self->leftPower = -0.1f;
           self->rightPower = 0.1f;
           lf_schedule(clear, SEC(0.55));
           break;
-  
+
         case 'd':
           self->leftPower = 0.1f;
           self->rightPower = -0.1f;
           lf_schedule(clear, SEC(0.55));
           break;
-  
+
         case 'u':
           self->leftPower = -0.1f;
           self->rightPower = 0.1f;
-          lf_schedule(clear, SEC(1.1));
+          lf_schedule(clear, SEC(1.3));
           break;
       }
-  
+
       lf_set(motor.left_power, self->leftPower);
       lf_set(motor.right_power, self->rightPower);
     =}
-  
-    reaction(clear) -> reset(MOVE_FORWARD) {=
 
+    reaction(clear) -> reset(MOVE_FORWARD) {=
       printf("TURN FINISHED: turnDirection=%c, old direction=%c\n",
-            self->turnDirection, self->currentDirection);
+             self->turnDirection, self->currentDirection);
 
       switch (self->turnDirection) {
         case 'a':
@@ -369,111 +1537,12 @@ reactor Robot {
 
       printf("NEW DIRECTION: %c\n", self->currentDirection);
 
+      // Clearing turnDirection is what tells MOVE_FORWARD "the turn is done".
+      self->turnDirection = ' ';
       lf_set_mode(MOVE_FORWARD);
-  =}
-    // reaction(clear) -> reset(MOVE_FORWARD) {=
-    //   printf("TURN FINISHED: turnDirection=%c, old direction=%c\n",
-    //          self->turnDirection, self->currentDirection);
-  
-    //   // Keep your existing direction-update switch here.
-  
-    //   printf("NEW DIRECTION: %c\n", self->currentDirection);
-  
-    //   lf_set_mode(MOVE_FORWARD);
-    // =}
+    =}
   }
-
-//   mode TURNING {
-//     reaction(reset) -> clear, motor.left_power, motor.right_power {=
-//       switch (self->turnDirection) {
-//         case 'a': // Turn left
-//           self->leftPower = -0.1f;
-//           self->rightPower = 0.1f;
-//           lf_schedule(clear, SEC(0.55));
-//           break;
-
-//         case 'd': // Turn right
-//           self->leftPower = 0.1f;
-//           self->rightPower = -0.1f;
-//           lf_schedule(clear, SEC(0.55));
-//           break;
-
-//         case 'u': // U-turn
-//           self->leftPower = -0.1f;
-//           self->rightPower = 0.1f;
-//           lf_schedule(clear, SEC(1.1));
-//           break;
-//       }
-
-//       lf_set(motor.left_power, self->leftPower);
-//       lf_set(motor.right_power, self->rightPower);
-//     =}
-
-//     reaction(clear) -> reset(MOVE_FORWARD) {=
-//       self->leftPower = 0.1f;
-//       self->rightPower = 0.1f;
-
-//       switch (self->turnDirection) {
-//         case 'a':
-//           switch (self->currentDirection) {
-//             case 'w': self->currentDirection = 'a'; break;
-//             case 'd': self->currentDirection = 'w'; break;
-//             case 's': self->currentDirection = 'd'; break;
-//             case 'a': self->currentDirection = 's'; break;
-//           }
-//           break;
-
-//         case 'd':
-//           switch (self->currentDirection) {
-//             case 'w': self->currentDirection = 'd'; break;
-//             case 'd': self->currentDirection = 's'; break;
-//             case 's': self->currentDirection = 'a'; break;
-//             case 'a': self->currentDirection = 'w'; break;
-//           }
-//           break;
-
-//         case 'u':
-//           switch (self->currentDirection) {
-//             case 'w': self->currentDirection = 's'; break;
-//             case 'd': self->currentDirection = 'a'; break;
-//             case 's': self->currentDirection = 'w'; break;
-//             case 'a': self->currentDirection = 'd'; break;
-//           }
-//           break;
-//       }
-
-//       lf_set_mode(MOVE_FORWARD);
-//     =}
-// }
-mode MOVE_FORWARD {
-  reaction(reset) -> clear, motor.left_power, motor.right_power {=
-    self->leftPower = 0.1f;
-    self->rightPower = 0.1f;
-
-    lf_set(motor.left_power, self->leftPower);
-    lf_set(motor.right_power, self->rightPower);
-
-    lf_schedule(clear, SEC(0.2));
-  =}
-
-  reaction(line.reflect) -> motor.left_power, motor.right_power {=
-    float correction = compute_pd(line.reflect->value, self->err_prev);
-    self->err_prev = _compute_err(line.reflect->value);
-
-    self->leftPower = _clamp(self->leftPower + correction);
-    self->rightPower = _clamp(self->rightPower - correction);
-
-    lf_set(motor.left_power, self->leftPower);
-    lf_set(motor.right_power, self->rightPower);
-  =}
-
-  reaction(clear) -> reset(DRIVING) {=
-    lf_set_mode(DRIVING);
-  =}
 }
-}
-
-
 
 reactor Bluetooth {
   output cmd: char
@@ -493,7 +1562,6 @@ reactor Bluetooth {
     }
   =}
 }
-
 
 main reactor {
   robot = new Robot()
