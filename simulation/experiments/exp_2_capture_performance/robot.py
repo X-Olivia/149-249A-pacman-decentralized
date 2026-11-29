@@ -80,7 +80,7 @@ class Ghost:
 
   def step(self, curr_time, dt):
     detections = self._camera.capture(curr_time)
-    if detections is not None:
+    if detections is not None and len(detections) > 0:
       self.policy.observe(self, detections)
 
     if self._turn_left:
