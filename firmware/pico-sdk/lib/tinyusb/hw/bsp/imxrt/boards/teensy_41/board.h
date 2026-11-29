@@ -1,4 +1,4 @@
-/*
+/* 
  * The MIT License (MIT)
  *
  * Copyright (c) 2019, Ha Thach (tinyusb.org)
@@ -29,21 +29,24 @@
 #define BOARD_H_
 
 
-// required since iMXRT MCUX-SDK include this file for board size
+// required since iMX RT10xx SDK include this file for board size
 #define BOARD_FLASH_SIZE (8 * 1024 * 1024)
 
-// LED D13: IOMUXC_GPIO_B0_03_GPIO2_IO03
-#define LED_PORT              BOARD_INITPINS_USER_LED_PERIPHERAL
-#define LED_PIN               BOARD_INITPINS_USER_LED_CHANNEL
+// LED
+#define LED_PINMUX            IOMUXC_GPIO_B0_03_GPIO2_IO03 // D13
+#define LED_PORT              GPIO2
+#define LED_PIN               3
 #define LED_STATE_ON          0
 
-// no button D12: IOMUXC_GPIO_B0_01_GPIO2_IO01
-#define BUTTON_PORT           BOARD_INITPINS_USER_BUTTON_PERIPHERAL
-#define BUTTON_PIN            BOARD_INITPINS_USER_BUTTON_CHANNEL
+// no button
+#define BUTTON_PINMUX         IOMUXC_GPIO_B0_01_GPIO2_IO01 // D12
+#define BUTTON_PORT           GPIO2
+#define BUTTON_PIN            1
 #define BUTTON_STATE_ACTIVE   0
 
-// UART D0, D1: IOMUXC_GPIO_AD_B0_03_LPUART6_RX, IOMUXC_GPIO_AD_B0_02_LPUART6_TX
+// UART
 #define UART_PORT             LPUART6
-#define UART_CLK_ROOT         BOARD_BOOTCLOCKRUN_UART_CLK_ROOT
+#define UART_RX_PINMUX        IOMUXC_GPIO_AD_B0_03_LPUART6_RX  // D0
+#define UART_TX_PINMUX        IOMUXC_GPIO_AD_B0_02_LPUART6_TX  // D1
 
 #endif /* BOARD_H_ */

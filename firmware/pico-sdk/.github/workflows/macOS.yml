@@ -9,7 +9,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-12
     steps:
       - name: Clean workspace
         run: |
@@ -17,13 +17,14 @@ jobs:
           rm -rf "${{ github.workspace }}"
           mkdir -p "${{ github.workspace }}"
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v3
       - name: Checkout submodules
         run: git submodule update --init
       - name: Install dependencies
         run: |
           brew install cmake
-          brew install --cask gcc-arm-embedded
+          brew tap ArmMbed/homebrew-formulae
+          brew install arm-none-eabi-gcc
 
       - name: Build Project
         # bash required otherwise this mysteriously (no error) fails at "Generating cyw43_bus_pio_spi.pio.h"

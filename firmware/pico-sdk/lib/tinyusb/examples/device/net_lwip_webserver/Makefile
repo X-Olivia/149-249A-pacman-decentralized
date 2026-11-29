@@ -1,9 +1,10 @@
 DEPS_SUBMODULES += lib/lwip
 
-include ../../build_system/make/make.mk
+include ../../../tools/top.mk
+include ../../make.mk
 
 # suppress warning caused by lwip
-CFLAGS_GCC += \
+GCC_CFLAGS += \
   -Wno-error=null-dereference \
   -Wno-error=unused-parameter \
   -Wno-error=unused-variable
@@ -63,9 +64,8 @@ SRC_C += \
   lib/lwip/src/netif/slipif.c \
   lib/lwip/src/apps/http/httpd.c \
   lib/lwip/src/apps/http/fs.c \
-  lib/lwip/src/apps/lwiperf/lwiperf.c \
   lib/networking/dhserver.c \
   lib/networking/dnserver.c \
   lib/networking/rndis_reports.c
 
-include ../../build_system/make/rules.mk
+include ../../rules.mk

@@ -27,7 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "bsp/board_api.h"
+#include "bsp/board.h"
 #include "tusb.h"
 
 //--------------------------------------------------------------------+
@@ -62,15 +62,7 @@ int main(void)
   board_init();
 
   // init device stack on configured roothub port
-  tusb_rhport_init_t dev_init = {
-    .role = TUSB_ROLE_DEVICE,
-    .speed = TUSB_SPEED_AUTO
-  };
-  tusb_init(BOARD_TUD_RHPORT, &dev_init);
-
-  if (board_init_after_tusb) {
-    board_init_after_tusb();
-  }
+  tud_init(BOARD_TUD_RHPORT);
 
   while (1)
   {
@@ -79,6 +71,8 @@ int main(void)
 
     hid_task();
   }
+
+  return 0;
 }
 
 //--------------------------------------------------------------------+
@@ -109,7 +103,7 @@ void tud_suspend_cb(bool remote_wakeup_en)
 // Invoked when usb bus is resumed
 void tud_resume_cb(void)
 {
-  blink_interval_ms = tud_mounted() ? BLINK_MOUNTED : BLINK_NOT_MOUNTED;
+  blink_interval_ms = BLINK_MOUNTED;
 }
 
 //--------------------------------------------------------------------+

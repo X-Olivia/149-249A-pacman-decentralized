@@ -2,6 +2,9 @@
 #include "esp_camera.h"
 #include <WiFi.h>
 
+#define RX_PIN 3
+#define TX_PIN 1
+
 // ===========================
 // Select camera model in board_config.h
 // ===========================
@@ -10,8 +13,8 @@
 // ===========================
 // Enter your WiFi credentials
 // ===========================
-const char *ssid = "***";
-const char *password = "***";
+const char *ssid = "ATTgcCWMjB";
+const char *password = "t8u5p9ike7ga";
 
 void startCameraServer();
 void setupLedFlash();
@@ -72,7 +75,7 @@ void setup_camera(camera_config_t* config){
     // camera init
     esp_err_t err = esp_camera_init(config);
     if (err != ESP_OK) {
-      Serial.printf("Camera init failed with error 0x%x", err);
+      Serial.printf("CAM:err=Camera init failed with error 0x%x", err);
       return;
     }
 
@@ -105,31 +108,27 @@ void setup_camera(camera_config_t* config){
 }
 
 void setup_wifi(){
+  Serial.println("CAM:info=WiFi connecting");
   WiFi.begin(ssid, password);
   WiFi.setSleep(false);
 
-  Serial.print("WiFi connecting");
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
-    Serial.print(".");
   }
-  Serial.println("");
-  Serial.println("WiFi connected");
+  Serial.println("CAM:info=WiFi connected");
 }
 
 void setup() {
-  Serial.begin(115200);
-  Serial.setDebugOutput(true);
-  Serial.println();
+  Serial.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
 
   camera_config_t config; // must live in setup, otherwise overflow
   setup_camera(&config);
   setup_wifi();
   startCameraServer();
 
-  Serial.print("Camera Ready! Use 'http://");
+  Serial.print("CAM:ip=");
   Serial.print(WiFi.localIP());
-  Serial.println("' to connect");
+  Serial.println();
 }
 
 void loop() {

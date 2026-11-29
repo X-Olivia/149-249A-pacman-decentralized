@@ -1,0 +1,52 @@
+target C {
+  platform: {
+    name: "rp2040",
+    board: "pololu_3pi_2040_robot"
+  },
+  single-threaded: true
+}
+
+preamble {=
+  #include <stdio.h>
+  #include "pico/stdlib.h"
+  #include "hardware/uart.h"
+  #include <stdlib.h>
+=}
+
+/** Polls UWB every 10 ms and outputs one number, which is the distance measured between the UWB and its anchor. */
+// Non-blocking. UART triggers an interrupt when something is sent
+reactor Camera {
+  output x: float
+  output weight: int
+  input uart_data: string
+  state ip: string
+
+  // useful once we have multiple uwb and ids
+  reaction(uart_data) -> weight, x {=
+    char* uart_string = uart_data->value;
+    char* use = strtok(uart_string, "=");
+    char* data = strtok(NULL, "");
+    
+    if (use != NULL && data != NULL) {
+      if  (strcmp(use, "info") == 0) {
+        printf("info=%s\n", data);
+      } else if (strcmp(use, "blob") == 0) {
+        float i_x = 0;
+        float i_y = 0;
+        int i_weight = 0;
+        if (sscanf(data, "%f,%f,%d", &i_x, &i_y, &i_weight) == 3) {
+          printf("x=%f, y=%f, weight=%d\n", i_x, i_y, i_weight);
+        } else {
+          printf("Invalid format\n");
+        }
+        lf_set(x, i_x);
+        lf_set(weight, i_weight);
+      } else if (strcmp(use, "ip") == 0) {
+        self->ip = data;
+        printf("ip=%s\n", self->ip);
+      } else {
+        printf("unknown=%s\n", data);
+      }
+    }
+  =}
+}

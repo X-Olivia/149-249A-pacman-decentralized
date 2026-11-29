@@ -20,9 +20,9 @@ struct color_RGB565 {
   color_RGB565(uint16_t pixel){
     uint8_t b0 = pixel & 0xFF;
     uint8_t b1 = (pixel >> 8) & 0xFF;
-    r = (b0 & 0b11111000)>>3;
-    g = ((b0 & 0b111) << 3) | ((b1 & 0b11100000)>>5);
-    b = b1 & 0b11111;
+    r = (b0 >> 3) & 0b00011111;
+    g = ((b0 << 3) & 0b00111000) | ((b1 >> 5) & 0b00000111);
+    b = b1 & 0b00011111;
   }
   static int distSq(const color_RGB565 &color1, const color_RGB565 &color2){
     int dr = color1.r - color2.r;
@@ -30,6 +30,35 @@ struct color_RGB565 {
     int db = color1.b - color2.b;
     return dr * dr + dg * dg + db * db;
   }
+
+  // convert a single pixel
+static void toHsl(uint16_t pixel) {
+    uint8_t b0 = pixel & 0xFF;
+    uint8_t b1 = (pixel >> 8) & 0xFF;
+    // all 64 bits
+    int r = (b0 >> 2) & 0b00111110;
+    int g = ((b0 << 3) & 0b00111000) | ((b1 >> 5) & 0b00000111);
+    int b = (b1 << 1) & 0b00111110;
+
+    int cmax = std::max({r, g, b});
+    int cmin = std::min({r, g, b});
+    int d = cmax - cmin;
+
+    int h = 0;
+    if (d != 0) {
+      if (cmax == r) {
+        h = (60 * (g - b)) / d;
+      } else if (cmax == g) {
+        h = (60 * (b - r)) / d + 120;
+      } else {
+        h = (60 * (r - g)) / d + 240;
+      }
+    }
+    if (h < 0) h += 360;
+
+    int l = (cmax + cmin) >> 1;
+    int s = (d == 0) ? 0 : (d * 100) / (63 - std::abs(cmax + cmin - 63));
+}
 };
 
 class Blob {
@@ -38,11 +67,12 @@ public:
   int miny;
   int maxx;
   int maxy;
+  int weight;
   int distThresholdSq;
   
   bool taken = false;
 
-  Blob(int x, int y, int i_distThresholdSq): minx(x), miny(y), maxx(x), maxy(y), distThresholdSq(i_distThresholdSq) {}
+  Blob(int x, int y, int i_distThresholdSq): minx(x), miny(y), maxx(x), maxy(y), distThresholdSq(i_distThresholdSq), weight(0) {}
 
   // add cood to blob
   void add(int x, int y) {
@@ -50,6 +80,7 @@ public:
     else if (x > maxx) maxx = x;
     if (y < miny) miny = y;
     else if (y > maxy) maxy = y;
+    weight += 1;
   }
 
   // useful for when we check the proximity later on
@@ -84,7 +115,7 @@ public:
   }
 
   // assumes frame is RGB565
-  void detectBlobs(camera_fb_t* frame, std::vector<Blob> &currentBlobs){
+  int detectBlobs(camera_fb_t* frame, std::vector<Blob> &currentBlobs){
     /*
       for every pixel in the image
       get the rgb
@@ -129,10 +160,16 @@ public:
         }
       }
     }
-    _removeSmallBlobs(currentBlobs);
-    for (const Blob &b : currentBlobs){
-      _drawRec(b.minx, b.maxx, b.miny, b.maxy, frame);
+    // _removeSmallBlobs(currentBlobs);
+    int heavy_idx = _getHeaviestBlob(currentBlobs);
+    if (heavy_idx >= 0){
+      Blob& heavy = currentBlobs[heavy_idx];
+      _drawRec(heavy.minx, heavy.maxx, heavy.miny, heavy.maxy, frame);
     }
+    return heavy_idx;
+    // for (const Blob &b : currentBlobs){
+    //   _drawRec(b.minx, b.maxx, b.miny, b.maxy, frame);
+    // }
   }
 private:
   void _removeSmallBlobs(std::vector<Blob> &currentBlobs){
@@ -141,6 +178,19 @@ private:
         currentBlobs.erase(currentBlobs.begin() + i);
       }
     }
+  }
+  // would be better if it was a heap
+    int _getHeaviestBlob(std::vector<Blob> &currentBlobs){
+    int heaviest = -1;
+    int weight = 0;
+    for (int i = 0; i < currentBlobs.size(); i++) {
+      Blob& currentBlob = currentBlobs[i];
+      if (currentBlob.weight > weight) {
+        weight = currentBlob.weight;
+        heaviest = i;
+      }
+    }
+    return heaviest;
   }
 
   void _drawHorLine(int y, int x1, int x2, camera_fb_t* frame){

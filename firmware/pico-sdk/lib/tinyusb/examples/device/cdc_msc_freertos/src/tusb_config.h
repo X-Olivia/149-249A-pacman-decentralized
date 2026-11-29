@@ -54,12 +54,10 @@
 #endif
 
 // This examples use FreeRTOS
-#ifndef CFG_TUSB_OS
 #define CFG_TUSB_OS           OPT_OS_FREERTOS
-#endif
 
 // Espressif IDF requires "freertos/" prefix in include path
-#if TUSB_MCU_VENDOR_ESPRESSIF
+#if TU_CHECK_MCU(OPT_MCU_ESP32S2, OPT_MCU_ESP32S3)
 #define CFG_TUSB_OS_INC_PATH  freertos/
 #endif
 

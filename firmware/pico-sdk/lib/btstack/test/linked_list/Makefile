@@ -1,11 +1,9 @@
 # Requirements: cpputest.github.io
 
 BTSTACK_ROOT =  ../..
-# CppuTest from pkg-config
-CFLAGS  += ${shell pkg-config --cflags CppuTest}
-LDFLAGS += ${shell pkg-config --libs   CppuTest}
+CPPUTEST_HOME = ${BTSTACK_ROOT}/test/cpputest
 
-CFLAGS += -DUNIT_TEST -g -Wall -Wnarrowing -Wconversion-null -Ibuild-coverage -I./
+CFLAGS  = -DUNIT_TEST -x c++ -g -Wall -Wnarrowing -Wconversion-null
 CFLAGS += -I${BTSTACK_ROOT}/src
 CFLAGS += -I${BTSTACK_ROOT}/include
 CFLAGS += -I..

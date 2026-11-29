@@ -15,10 +15,9 @@
 #include "btstack_debug.h"
 
 #ifdef ENABLE_TLV_FLASH_EXPLICIT_DELETE_FIELD
-// Provide additional bytes for 3 x delete fields of 4 bytes (in both banks)
-// note: only valid for alignments: 1,2 and 4
+// Provide additional bytes for 3 x delete fields (in both banks)
 #define HAL_FLASH_BANK_MEMORY_STORAGE_SIZE (256 + 24)
-#define TAG_OVERHEAD 12
+#define TAG_OVERHEAD 16
 #else
 #define HAL_FLASH_BANK_MEMORY_STORAGE_SIZE (256)
 #define TAG_OVERHEAD 8
@@ -252,7 +251,7 @@ TEST(BSTACK_TLV, TestWriteResetRead){
     CHECK_EQUAL(buffer, data);
 }
 
-TEST(BSTACK_TLV, TestFullBankNormal){
+TEST(BSTACK_TLV, TestFullBank){
     btstack_tlv_impl = btstack_tlv_flash_bank_init_instance(&btstack_tlv_context, hal_flash_bank_impl, &hal_flash_bank_context);
 
     // fill-up flash bank
@@ -392,8 +391,6 @@ int main (int argc, const char * argv[]){
     // log into file using HCI_DUMP_PACKETLOGGER format
 #ifdef ENABLE_TLV_FLASH_WRITE_ONCE
     const char * pklg_path = "hci_dump_write_once.pklg";
-#elif defined(ENABLE_TLV_FLASH_EXPLICIT_DELETE_FIELD)
-    const char * pklg_path = "hci_dump_delete_field.pklg";
 #else
     const char * pklg_path = "hci_dump.pklg";
 #endif

@@ -32,13 +32,10 @@
 all compile: lwip_fuzz lwip_fuzz2 lwip_fuzz3
 .PHONY: all clean
 
-ifeq ($(origin CC), default)
-CC=afl-gcc
-endif
-
+CC?=afl-gcc
 LDFLAGS=-lm
 # use 'make D=-DUSER_DEFINE' to pass a user define to gcc
-CFLAGS=-O2 $(D)
+CFLAGS=-O0 $(D)
 
 LWIPDIR=../../src
 CONTRIBDIR=../../contrib

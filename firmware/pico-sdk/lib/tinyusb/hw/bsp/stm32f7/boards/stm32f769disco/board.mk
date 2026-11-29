@@ -1,10 +1,4 @@
-MCU_VARIANT = stm32f769xx
-
 # Only OTG-HS has a connector on this board
-RHPORT_SPEED = OPT_MODE_FULL_SPEED OPT_MODE_HIGH_SPEED
-RHPORT_DEVICE ?= 1
-RHPORT_HOST ?= 1
-
 PORT ?= 1
 SPEED ?= high
 
@@ -12,10 +6,13 @@ CFLAGS += \
   -DSTM32F769xx \
   -DHSE_VALUE=25000000 \
 
-# Linker
-LD_FILE_GCC = $(BOARD_PATH)/STM32F769ZITx_FLASH.ld
+# GCC
+GCC_LD_FILE = $(BOARD_PATH)/STM32F769ZITx_FLASH.ld
+GCC_SRC_S += $(ST_CMSIS)/Source/Templates/gcc/startup_stm32f769xx.s
 
-JLINK_DEVICE = stm32f769ni
+# IAR
+IAR_SRC_S += $(ST_CMSIS)/Source/Templates/iar/startup_stm32f769xx.s
+IAR_LD_FILE = $(ST_CMSIS)/Source/Templates/iar/linker/stm32f769xx_flash.icf
 
 # flash target using on-board stlink
 flash: flash-stlink

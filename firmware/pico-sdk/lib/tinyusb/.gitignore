@@ -1,22 +1,18 @@
 html
 latex
-*.a
 *.d
 *.o
 *.P
+*.map
 *.axf
 *.bin
-*.elf
-*.env
-*.ind
-*.log
-*.map
-*.obj
 *.jlink
 *.emSession
-*.ninja*
+*.elf
+*.ind
+.env
 .settings/
-.vscode/
+.idea/
 .gdb_history
 /examples/*/*/build*
 test_old/
@@ -25,16 +21,10 @@ _build
 /examples/*/*/ses
 /examples/*/*/ozone
 /examples/obsolete
-hw/bsp/**/cubemx/*/
-.mxproject
 # coverity intermediate files
 cov-int
 # cppcheck build directories
 *-build-dir
 /_bin/
 __pycache__
-cmake-build-*
-sdkconfig
-.PVS-Studio
-.vscode/
-build/
+

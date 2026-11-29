@@ -53,128 +53,90 @@ struct side_data {
 /**
  * Resolve frame duration in us
  * us              Frame duration in us
- * hrmode          High-resolution mode indication
  * return          Frame duration identifier, or LC3_NUM_DT
  */
-static enum lc3_dt resolve_dt(int us, bool hrmode)
+static enum lc3_dt resolve_dt(int us)
 {
-    return LC3_PLUS && us ==  2500 ? LC3_DT_2M5 :
-           LC3_PLUS && us ==  5000 ? LC3_DT_5M  :
-           !hrmode  && us ==  7500 ? LC3_DT_7M5 :
-                       us == 10000 ? LC3_DT_10M : LC3_NUM_DT;
+    return us ==  7500 ? LC3_DT_7M5 :
+           us == 10000 ? LC3_DT_10M : LC3_NUM_DT;
 }
 
 /**
  * Resolve samplerate in Hz
  * hz              Samplerate in Hz
- * hrmode          High-resolution mode indication
  * return          Sample rate identifier, or LC3_NUM_SRATE
  */
-static enum lc3_srate resolve_srate(int hz, bool hrmode)
+static enum lc3_srate resolve_sr(int hz)
 {
-    hrmode = LC3_PLUS_HR && hrmode;
-
-    return !hrmode && hz ==  8000 ? LC3_SRATE_8K     :
-           !hrmode && hz == 16000 ? LC3_SRATE_16K    :
-           !hrmode && hz == 24000 ? LC3_SRATE_24K    :
-           !hrmode && hz == 32000 ? LC3_SRATE_32K    :
-           !hrmode && hz == 48000 ? LC3_SRATE_48K    :
-            hrmode && hz == 48000 ? LC3_SRATE_48K_HR :
-            hrmode && hz == 96000 ? LC3_SRATE_96K_HR : LC3_NUM_SRATE;
+    return hz ==  8000 ? LC3_SRATE_8K  : hz == 16000 ? LC3_SRATE_16K :
+           hz == 24000 ? LC3_SRATE_24K : hz == 32000 ? LC3_SRATE_32K :
+           hz == 48000 ? LC3_SRATE_48K : LC3_NUM_SRATE;
 }
 
 /**
  * Return the number of PCM samples in a frame
  */
-LC3_EXPORT int lc3_hr_frame_samples(bool hrmode, int dt_us, int sr_hz)
+int lc3_frame_samples(int dt_us, int sr_hz)
 {
-    enum lc3_dt dt = resolve_dt(dt_us, hrmode);
-    enum lc3_srate sr = resolve_srate(sr_hz, hrmode);
+    enum lc3_dt dt = resolve_dt(dt_us);
+    enum lc3_srate sr = resolve_sr(sr_hz);
 
     if (dt >= LC3_NUM_DT || sr >= LC3_NUM_SRATE)
         return -1;
 
-    return lc3_ns(dt, sr);
-}
-
-LC3_EXPORT int lc3_frame_samples(int dt_us, int sr_hz)
-{
-    return lc3_hr_frame_samples(false, dt_us, sr_hz);
+    return LC3_NS(dt, sr);
 }
 
 /**
- * Return the size of frames or frame blocks, from bitrate
+ * Return the size of frames, from bitrate
  */
-LC3_EXPORT int lc3_hr_frame_block_bytes(
-    bool hrmode, int dt_us, int sr_hz, int nchannels, int bitrate)
+int lc3_frame_bytes(int dt_us, int bitrate)
 {
-    enum lc3_dt dt = resolve_dt(dt_us, hrmode);
-    enum lc3_srate sr = resolve_srate(sr_hz, hrmode);
-
-    if (dt >= LC3_NUM_DT || sr >= LC3_NUM_SRATE
-            || nchannels < 1 || nchannels > 8 || bitrate < 0)
+    if (resolve_dt(dt_us) >= LC3_NUM_DT)
         return -1;
 
-    bitrate = LC3_CLIP(bitrate, 0, 8*LC3_HR_MAX_BITRATE);
+    if (bitrate < LC3_MIN_BITRATE)
+        return LC3_MIN_FRAME_BYTES;
 
-    return LC3_CLIP((bitrate * (int)(1 + dt)) / 3200,
-        nchannels * lc3_min_frame_bytes(dt, sr),
-        nchannels * lc3_max_frame_bytes(dt, sr) );
-}
+    if (bitrate > LC3_MAX_BITRATE)
+        return LC3_MAX_FRAME_BYTES;
 
-LC3_EXPORT int lc3_frame_bock_bytes(int dt_us, int nchannels, int bitrate)
-{
-    return lc3_hr_frame_block_bytes(false, dt_us, 8000, nchannels, bitrate);
-}
+    int nbytes = ((unsigned)bitrate * dt_us) / (1000*1000*8);
 
-LC3_EXPORT int lc3_hr_frame_bytes(
-    bool hrmode, int dt_us, int sr_hz, int bitrate)
-{
-    return lc3_hr_frame_block_bytes(hrmode, dt_us, sr_hz, 1, bitrate);
-}
-
-LC3_EXPORT int lc3_frame_bytes(int dt_us, int bitrate)
-{
-    return lc3_hr_frame_bytes(false, dt_us, 8000, bitrate);
+    return LC3_CLIP(nbytes, LC3_MIN_FRAME_BYTES, LC3_MAX_FRAME_BYTES);
 }
 
 /**
- * Resolve the bitrate, from the size of frames or frame blocks
+ * Resolve the bitrate, from the size of frames
  */
-LC3_EXPORT int lc3_hr_resolve_bitrate(
-    bool hrmode, int dt_us, int sr_hz, int nbytes)
+int lc3_resolve_bitrate(int dt_us, int nbytes)
 {
-    enum lc3_dt dt = resolve_dt(dt_us, hrmode);
-    enum lc3_srate sr = resolve_srate(sr_hz, hrmode);
-
-    if (dt >= LC3_NUM_DT || sr >= LC3_NUM_SRATE || nbytes < 0)
+    if (resolve_dt(dt_us) >= LC3_NUM_DT)
         return -1;
 
-    return LC3_MIN(((int64_t)nbytes * 3200 + dt) / (1 + dt), INT_MAX);
-}
+    if (nbytes < LC3_MIN_FRAME_BYTES)
+        return LC3_MIN_BITRATE;
 
-LC3_EXPORT int lc3_resolve_bitrate(int dt_us, int nbytes)
-{
-    return lc3_hr_resolve_bitrate(false, dt_us, 8000, nbytes);
+    if (nbytes > LC3_MAX_FRAME_BYTES)
+        return LC3_MAX_BITRATE;
+
+    int bitrate = ((unsigned)nbytes * (1000*1000*8) + dt_us/2) / dt_us;
+
+    return LC3_CLIP(bitrate, LC3_MIN_BITRATE, LC3_MAX_BITRATE);
 }
 
 /**
  * Return algorithmic delay, as a number of samples
  */
-LC3_EXPORT int lc3_hr_delay_samples(bool hrmode, int dt_us, int sr_hz)
+int lc3_delay_samples(int dt_us, int sr_hz)
 {
-    enum lc3_dt dt = resolve_dt(dt_us, hrmode);
-    enum lc3_srate sr = resolve_srate(sr_hz, hrmode);
+    enum lc3_dt dt = resolve_dt(dt_us);
+    enum lc3_srate sr = resolve_sr(sr_hz);
 
     if (dt >= LC3_NUM_DT || sr >= LC3_NUM_SRATE)
         return -1;
 
-    return 2 * lc3_nd(dt, sr) - lc3_ns(dt, sr);
-}
-
-LC3_EXPORT int lc3_delay_samples(int dt_us, int sr_hz)
-{
-    return lc3_hr_delay_samples(false, dt_us, sr_hz);
+    return (dt == LC3_DT_7M5 ? 8 : 5) * (LC3_SRATE_KHZ(sr) / 2);
 }
 
 
@@ -195,9 +157,9 @@ static void load_s16(
     enum lc3_dt dt = encoder->dt;
     enum lc3_srate sr = encoder->sr_pcm;
 
-    int16_t *xt = (int16_t *)encoder->x + encoder->xt_off;
-    float *xs = encoder->x + encoder->xs_off;
-    int ns = lc3_ns(dt, sr);
+    int16_t *xt = encoder->xt;
+    float *xs = encoder->xs;
+    int ns = LC3_NS(dt, sr);
 
     for (int i = 0; i < ns; i++, pcm += stride)
         xt[i] = *pcm, xs[i] = *pcm;
@@ -216,13 +178,13 @@ static void load_s24(
     enum lc3_dt dt = encoder->dt;
     enum lc3_srate sr = encoder->sr_pcm;
 
-    int16_t *xt = (int16_t *)encoder->x + encoder->xt_off;
-    float *xs = encoder->x + encoder->xs_off;
-    int ns = lc3_ns(dt, sr);
+    int16_t *xt = encoder->xt;
+    float *xs = encoder->xs;
+    int ns = LC3_NS(dt, sr);
 
     for (int i = 0; i < ns; i++, pcm += stride) {
         xt[i] = *pcm >> 8;
-        xs[i] = lc3_ldexpf(*pcm, -8);
+        xs[i] = ldexpf(*pcm, -8);
     }
 }
 
@@ -239,9 +201,9 @@ static void load_s24_3le(
     enum lc3_dt dt = encoder->dt;
     enum lc3_srate sr = encoder->sr_pcm;
 
-    int16_t *xt = (int16_t *)encoder->x + encoder->xt_off;
-    float *xs = encoder->x + encoder->xs_off;
-    int ns = lc3_ns(dt, sr);
+    int16_t *xt = encoder->xt;
+    float *xs = encoder->xs;
+    int ns = LC3_NS(dt, sr);
 
     for (int i = 0; i < ns; i++, pcm += 3*stride) {
         int32_t in = ((uint32_t)pcm[0] <<  8) |
@@ -249,7 +211,7 @@ static void load_s24_3le(
                      ((uint32_t)pcm[2] << 24)  ;
 
         xt[i] = in >> 16;
-        xs[i] = lc3_ldexpf(in, -16);
+        xs[i] = ldexpf(in, -16);
     }
 }
 
@@ -266,12 +228,12 @@ static void load_float(
     enum lc3_dt dt = encoder->dt;
     enum lc3_srate sr = encoder->sr_pcm;
 
-    int16_t *xt = (int16_t *)encoder->x + encoder->xt_off;
-    float *xs = encoder->x + encoder->xs_off;
-    int ns = lc3_ns(dt, sr);
+    int16_t *xt = encoder->xt;
+    float *xs = encoder->xs;
+    int ns = LC3_NS(dt, sr);
 
     for (int i = 0; i < ns; i++, pcm += stride) {
-        xs[i] = lc3_ldexpf(*pcm, 15);
+        xs[i] = ldexpf(*pcm, 15);
         xt[i] = LC3_SAT16((int32_t)xs[i]);
     }
 }
@@ -280,21 +242,20 @@ static void load_float(
  * Frame Analysis
  * encoder         Encoder state
  * nbytes          Size in bytes of the frame
- * side            Return frame data
+ * side, xq        Return frame data
  */
 static void analyze(struct lc3_encoder *encoder,
-    int nbytes, struct side_data *side)
+    int nbytes, struct side_data *side, uint16_t *xq)
 {
     enum lc3_dt dt = encoder->dt;
     enum lc3_srate sr = encoder->sr;
     enum lc3_srate sr_pcm = encoder->sr_pcm;
+    int ns = LC3_NS(dt, sr_pcm);
+    int nt = LC3_NT(sr_pcm);
 
-    int16_t *xt = (int16_t *)encoder->x + encoder->xt_off;
-    float *xs = encoder->x + encoder->xs_off;
-    int ns = lc3_ns(dt, sr_pcm);
-    int nt = lc3_nt(sr_pcm);
-
-    float *xd = encoder->x + encoder->xd_off;
+    int16_t *xt = encoder->xt;
+    float *xs = encoder->xs;
+    float *xd = encoder->xd;
     float *xf = xs;
 
     /* --- Temporal --- */
@@ -308,7 +269,7 @@ static void analyze(struct lc3_encoder *encoder,
 
     /* --- Spectral --- */
 
-    float e[LC3_MAX_BANDS];
+    float e[LC3_NUM_BANDS];
 
     lc3_mdct_forward(dt, sr_pcm, sr, xs, xd, xf);
 
@@ -318,30 +279,29 @@ static void analyze(struct lc3_encoder *encoder,
 
     side->bw = lc3_bwdet_run(dt, sr, e);
 
-    lc3_sns_analyze(dt, sr, nbytes, e, att, &side->sns, xf, xf);
+    lc3_sns_analyze(dt, sr, e, att, &side->sns, xf, xf);
 
     lc3_tns_analyze(dt, side->bw, nn_flag, nbytes, &side->tns, xf);
 
     lc3_spec_analyze(dt, sr,
         nbytes, side->pitch_present, &side->tns,
-        &encoder->spec, xf, &side->spec);
+        &encoder->spec, xf, xq, &side->spec);
 }
 
 /**
  * Encode bitstream
  * encoder         Encoder state
- * side            The frame data
+ * side, xq        The frame data
  * nbytes          Target size of the frame (20 to 400)
  * buffer          Output bitstream buffer of `nbytes` size
  */
 static void encode(struct lc3_encoder *encoder,
-    const struct side_data *side, int nbytes, void *buffer)
+    const struct side_data *side, uint16_t *xq, int nbytes, void *buffer)
 {
     enum lc3_dt dt = encoder->dt;
     enum lc3_srate sr = encoder->sr;
-
-    float *xf = encoder->x + encoder->xs_off;
     enum lc3_bandwidth bw = side->bw;
+    float *xf = encoder->xs;
 
     lc3_bits_t bits;
 
@@ -360,7 +320,8 @@ static void encode(struct lc3_encoder *encoder,
     if (side->pitch_present)
         lc3_ltpf_put_data(&bits, &side->ltpf);
 
-    lc3_spec_encode(&bits, dt, sr, bw, nbytes, &side->spec, xf);
+    lc3_spec_encode(&bits,
+        dt, sr, bw, nbytes, xq, &side->spec, xf);
 
     lc3_flush_bits(&bits);
 }
@@ -368,67 +329,56 @@ static void encode(struct lc3_encoder *encoder,
 /**
  * Return size needed for an encoder
  */
-LC3_EXPORT unsigned lc3_hr_encoder_size(bool hrmode, int dt_us, int sr_hz)
+unsigned lc3_encoder_size(int dt_us, int sr_hz)
 {
-    if (resolve_dt(dt_us, hrmode) >= LC3_NUM_DT ||
-        resolve_srate(sr_hz, hrmode) >= LC3_NUM_SRATE)
+    if (resolve_dt(dt_us) >= LC3_NUM_DT ||
+        resolve_sr(sr_hz) >= LC3_NUM_SRATE)
         return 0;
 
     return sizeof(struct lc3_encoder) +
         (LC3_ENCODER_BUFFER_COUNT(dt_us, sr_hz)-1) * sizeof(float);
 }
 
-LC3_EXPORT unsigned lc3_encoder_size(int dt_us, int sr_hz)
-{
-    return lc3_hr_encoder_size(false, dt_us, sr_hz);
-}
-
 /**
  * Setup encoder
  */
-LC3_EXPORT struct lc3_encoder *lc3_hr_setup_encoder(
-    bool hrmode, int dt_us, int sr_hz, int sr_pcm_hz, void *mem)
+struct lc3_encoder *lc3_setup_encoder(
+    int dt_us, int sr_hz, int sr_pcm_hz, void *mem)
 {
     if (sr_pcm_hz <= 0)
         sr_pcm_hz = sr_hz;
 
-    enum lc3_dt dt = resolve_dt(dt_us, hrmode);
-    enum lc3_srate sr = resolve_srate(sr_hz, hrmode);
-    enum lc3_srate sr_pcm = resolve_srate(sr_pcm_hz, hrmode);
+    enum lc3_dt dt = resolve_dt(dt_us);
+    enum lc3_srate sr = resolve_sr(sr_hz);
+    enum lc3_srate sr_pcm = resolve_sr(sr_pcm_hz);
 
     if (dt >= LC3_NUM_DT || sr_pcm >= LC3_NUM_SRATE || sr > sr_pcm || !mem)
         return NULL;
 
     struct lc3_encoder *encoder = mem;
-    int ns = lc3_ns(dt, sr_pcm);
-    int nt = lc3_nt(sr_pcm);
+    int ns = LC3_NS(dt, sr_pcm);
+    int nt = LC3_NT(sr_pcm);
 
     *encoder = (struct lc3_encoder){
         .dt = dt, .sr = sr,
         .sr_pcm = sr_pcm,
 
-        .xt_off = nt,
-        .xs_off = (nt + ns) / 2,
-        .xd_off = (nt + ns) / 2 + ns,
+        .xt = (int16_t *)encoder->s + nt,
+        .xs = encoder->s + (nt+ns)/2,
+        .xd = encoder->s + (nt+ns)/2 + ns,
     };
 
-    memset(encoder->x, 0,
+    memset(encoder->s, 0,
         LC3_ENCODER_BUFFER_COUNT(dt_us, sr_pcm_hz) * sizeof(float));
 
     return encoder;
 }
 
-LC3_EXPORT struct lc3_encoder *lc3_setup_encoder(
-    int dt_us, int sr_hz, int sr_pcm_hz, void *mem)
-{
-    return lc3_hr_setup_encoder(false, dt_us, sr_hz, sr_pcm_hz, mem);
-}
-
 /**
  * Encode a frame
  */
-LC3_EXPORT int lc3_encode(struct lc3_encoder *encoder,
-    enum lc3_pcm_format fmt, const void *pcm, int stride, int nbytes, void *out)
+int lc3_encode(struct lc3_encoder *encoder, enum lc3_pcm_format fmt,
+    const void *pcm, int stride, int nbytes, void *out)
 {
     static void (* const load[])(struct lc3_encoder *, const void *, int) = {
         [LC3_PCM_FORMAT_S16    ] = load_s16,
@@ -439,19 +389,20 @@ LC3_EXPORT int lc3_encode(struct lc3_encoder *encoder,
 
     /* --- Check parameters --- */
 
-    if (!encoder || nbytes < lc3_min_frame_bytes(encoder->dt, encoder->sr)
-                 || nbytes > lc3_max_frame_bytes(encoder->dt, encoder->sr))
+    if (!encoder || nbytes < LC3_MIN_FRAME_BYTES
+                 || nbytes > LC3_MAX_FRAME_BYTES)
         return -1;
 
     /* --- Processing --- */
 
     struct side_data side;
+    uint16_t xq[LC3_NE(encoder->dt, encoder->sr)];
 
     load[fmt](encoder, pcm, stride);
 
-    analyze(encoder, nbytes, &side);
+    analyze(encoder, nbytes, &side, xq);
 
-    encode(encoder, &side, nbytes, out);
+    encode(encoder, &side, xq, nbytes, out);
 
     return 0;
 }
@@ -474,8 +425,8 @@ static void store_s16(
     enum lc3_dt dt = decoder->dt;
     enum lc3_srate sr = decoder->sr_pcm;
 
-    float *xs = decoder->x + decoder->xs_off;
-    int ns = lc3_ns(dt, sr);
+    float *xs = decoder->xs;
+    int ns = LC3_NS(dt, sr);
 
     for ( ; ns > 0; ns--, xs++, pcm += stride) {
         int32_t s = *xs >= 0 ? (int)(*xs + 0.5f) : (int)(*xs - 0.5f);
@@ -496,12 +447,12 @@ static void store_s24(
     enum lc3_dt dt = decoder->dt;
     enum lc3_srate sr = decoder->sr_pcm;
 
-    float *xs = decoder->x + decoder->xs_off;
-    int ns = lc3_ns(dt, sr);
+    float *xs = decoder->xs;
+    int ns = LC3_NS(dt, sr);
 
     for ( ; ns > 0; ns--, xs++, pcm += stride) {
-        int32_t s = *xs >= 0 ? (int32_t)(lc3_ldexpf(*xs, 8) + 0.5f)
-                             : (int32_t)(lc3_ldexpf(*xs, 8) - 0.5f);
+        int32_t s = *xs >= 0 ? (int32_t)(ldexpf(*xs, 8) + 0.5f)
+                             : (int32_t)(ldexpf(*xs, 8) - 0.5f);
         *pcm = LC3_SAT24(s);
     }
 }
@@ -519,12 +470,12 @@ static void store_s24_3le(
     enum lc3_dt dt = decoder->dt;
     enum lc3_srate sr = decoder->sr_pcm;
 
-    float *xs = decoder->x + decoder->xs_off;
-    int ns = lc3_ns(dt, sr);
+    float *xs = decoder->xs;
+    int ns = LC3_NS(dt, sr);
 
     for ( ; ns > 0; ns--, xs++, pcm += 3*stride) {
-        int32_t s = *xs >= 0 ? (int32_t)(lc3_ldexpf(*xs, 8) + 0.5f)
-                             : (int32_t)(lc3_ldexpf(*xs, 8) - 0.5f);
+        int32_t s = *xs >= 0 ? (int32_t)(ldexpf(*xs, 8) + 0.5f)
+                             : (int32_t)(ldexpf(*xs, 8) - 0.5f);
 
         s = LC3_SAT24(s);
         pcm[0] = (s >>  0) & 0xff;
@@ -546,11 +497,11 @@ static void store_float(
     enum lc3_dt dt = decoder->dt;
     enum lc3_srate sr = decoder->sr_pcm;
 
-    float *xs = decoder->x + decoder->xs_off;
-    int ns = lc3_ns(dt, sr);
+    float *xs = decoder->xs;
+    int ns = LC3_NS(dt, sr);
 
     for ( ; ns > 0; ns--, xs++, pcm += stride) {
-        float s = lc3_ldexpf(*xs, -15);
+        float s = ldexpf(*xs, -15);
         *pcm = fminf(fmaxf(s, -1.f), 1.f);
     }
 }
@@ -568,9 +519,9 @@ static int decode(struct lc3_decoder *decoder,
     enum lc3_dt dt = decoder->dt;
     enum lc3_srate sr = decoder->sr;
 
-    float *xf = decoder->x + decoder->xs_off;
-    int ns = lc3_ns(dt, sr);
-    int ne = lc3_ne(dt, sr);
+    float *xf = decoder->xs;
+    int ns = LC3_NS(dt, sr);
+    int ne = LC3_NE(dt, sr);
 
     lc3_bits_t bits;
     int ret = 0;
@@ -583,8 +534,7 @@ static int decode(struct lc3_decoder *decoder,
     if ((ret = lc3_spec_get_side(&bits, dt, sr, &side->spec)) < 0)
         return ret;
 
-    if ((ret = lc3_tns_get_data(&bits, dt, side->bw, nbytes, &side->tns)) < 0)
-        return ret;
+    lc3_tns_get_data(&bits, dt, side->bw, nbytes, &side->tns);
 
     side->pitch_present = lc3_get_bit(&bits);
 
@@ -592,7 +542,7 @@ static int decode(struct lc3_decoder *decoder,
         return ret;
 
     if (side->pitch_present)
-      lc3_ltpf_get_data(&bits, &side->ltpf);
+        lc3_ltpf_get_data(&bits, &side->ltpf);
 
     if ((ret = lc3_spec_decode(&bits, dt, sr,
                     side->bw, nbytes, &side->spec, xf)) < 0)
@@ -616,15 +566,13 @@ static void synthesize(struct lc3_decoder *decoder,
     enum lc3_srate sr = decoder->sr;
     enum lc3_srate sr_pcm = decoder->sr_pcm;
 
-    float *xf = decoder->x + decoder->xs_off;
-    int ns = lc3_ns(dt, sr_pcm);
-    int ne = lc3_ne(dt, sr);
+    float *xf = decoder->xs;
+    int ns = LC3_NS(dt, sr_pcm);
+    int ne = LC3_NE(dt, sr);
 
-    float *xg = decoder->x + decoder->xg_off;
+    float *xg = decoder->xg;
+    float *xd = decoder->xd;
     float *xs = xf;
-
-    float *xd = decoder->x + decoder->xd_off;
-    float *xh = decoder->x + decoder->xh_off;
 
     if (side) {
         enum lc3_bandwidth bw = side->bw;
@@ -645,9 +593,8 @@ static void synthesize(struct lc3_decoder *decoder,
         lc3_mdct_inverse(dt, sr_pcm, sr, xf, xd, xs);
     }
 
-    if (!lc3_hr(sr))
-        lc3_ltpf_synthesize(dt, sr_pcm, nbytes, &decoder->ltpf,
-            side && side->pitch_present ? &side->ltpf : NULL, xh, xs);
+    lc3_ltpf_synthesize(dt, sr_pcm, nbytes, &decoder->ltpf,
+        side && side->pitch_present ? &side->ltpf : NULL, decoder->xh, xs);
 }
 
 /**
@@ -658,81 +605,70 @@ static void complete(struct lc3_decoder *decoder)
 {
     enum lc3_dt dt = decoder->dt;
     enum lc3_srate sr_pcm = decoder->sr_pcm;
-    int nh = lc3_nh(dt, sr_pcm);
-    int ns = lc3_ns(dt, sr_pcm);
+    int nh = LC3_NH(dt, sr_pcm);
+    int ns = LC3_NS(dt, sr_pcm);
 
-    decoder->xs_off = decoder->xs_off - decoder->xh_off < nh ?
-        decoder->xs_off + ns : decoder->xh_off;
+    decoder->xs = decoder->xs - decoder->xh < nh - ns ?
+        decoder->xs + ns : decoder->xh;
 }
 
 /**
  * Return size needed for a decoder
  */
-LC3_EXPORT unsigned lc3_hr_decoder_size(bool hrmode, int dt_us, int sr_hz)
+unsigned lc3_decoder_size(int dt_us, int sr_hz)
 {
-    if (resolve_dt(dt_us, hrmode) >= LC3_NUM_DT ||
-        resolve_srate(sr_hz, hrmode) >= LC3_NUM_SRATE)
+    if (resolve_dt(dt_us) >= LC3_NUM_DT ||
+        resolve_sr(sr_hz) >= LC3_NUM_SRATE)
         return 0;
 
     return sizeof(struct lc3_decoder) +
         (LC3_DECODER_BUFFER_COUNT(dt_us, sr_hz)-1) * sizeof(float);
 }
 
-LC3_EXPORT unsigned lc3_decoder_size(int dt_us, int sr_hz)
-{
-    return lc3_hr_decoder_size(false, dt_us, sr_hz);
-}
-
 /**
  * Setup decoder
  */
-LC3_EXPORT struct lc3_decoder *lc3_hr_setup_decoder(
-    bool hrmode, int dt_us, int sr_hz, int sr_pcm_hz, void *mem)
+struct lc3_decoder *lc3_setup_decoder(
+    int dt_us, int sr_hz, int sr_pcm_hz, void *mem)
 {
     if (sr_pcm_hz <= 0)
         sr_pcm_hz = sr_hz;
 
-    enum lc3_dt dt = resolve_dt(dt_us, hrmode);
-    enum lc3_srate sr = resolve_srate(sr_hz, hrmode);
-    enum lc3_srate sr_pcm = resolve_srate(sr_pcm_hz, hrmode);
+    enum lc3_dt dt = resolve_dt(dt_us);
+    enum lc3_srate sr = resolve_sr(sr_hz);
+    enum lc3_srate sr_pcm = resolve_sr(sr_pcm_hz);
 
     if (dt >= LC3_NUM_DT || sr_pcm >= LC3_NUM_SRATE || sr > sr_pcm || !mem)
         return NULL;
 
     struct lc3_decoder *decoder = mem;
-    int nh = lc3_nh(dt, sr_pcm);
-    int ns = lc3_ns(dt, sr_pcm);
-    int nd = lc3_nd(dt, sr_pcm);
+    int nh = LC3_NH(dt, sr_pcm);
+    int ns = LC3_NS(dt, sr_pcm);
+    int nd = LC3_ND(dt, sr_pcm);
 
     *decoder = (struct lc3_decoder){
         .dt = dt, .sr = sr,
         .sr_pcm = sr_pcm,
 
-        .xh_off = 0,
-        .xs_off = nh,
-        .xd_off = nh + ns,
-        .xg_off = nh + ns + nd,
+        .xh = decoder->s,
+        .xs = decoder->s + nh-ns,
+        .xd = decoder->s + nh,
+        .xg = decoder->s + nh+nd,
     };
 
     lc3_plc_reset(&decoder->plc);
 
-    memset(decoder->x, 0,
+    memset(decoder->s, 0,
         LC3_DECODER_BUFFER_COUNT(dt_us, sr_pcm_hz) * sizeof(float));
 
     return decoder;
 }
 
-LC3_EXPORT struct lc3_decoder *lc3_setup_decoder(
-    int dt_us, int sr_hz, int sr_pcm_hz, void *mem)
-{
-    return lc3_hr_setup_decoder(false, dt_us, sr_hz, sr_pcm_hz, mem);
-}
-
 /**
  * Decode a frame
  */
-LC3_EXPORT int lc3_decode(struct lc3_decoder *decoder,
-    const void *in, int nbytes, enum lc3_pcm_format fmt, void *pcm, int stride)
+int lc3_decode(struct lc3_decoder *decoder, const void *in, int nbytes,
+    enum lc3_pcm_format fmt, void *pcm, int stride)
 {
     static void (* const store[])(struct lc3_decoder *, void *, int) = {
         [LC3_PCM_FORMAT_S16    ] = store_s16,
@@ -747,7 +683,7 @@ LC3_EXPORT int lc3_decode(struct lc3_decoder *decoder,
         return -1;
 
     if (in && (nbytes < LC3_MIN_FRAME_BYTES ||
-               nbytes > lc3_max_frame_bytes(decoder->dt, decoder->sr) ))
+               nbytes > LC3_MAX_FRAME_BYTES   ))
         return -1;
 
     /* --- Processing --- */

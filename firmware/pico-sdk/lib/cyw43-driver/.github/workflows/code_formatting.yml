@@ -8,8 +8,7 @@ concurrency:
 
 jobs:
   code-formatting:
-    # Pin to ubuntu-22.04 to get the correct version of uncrustify.
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v3
     - uses: actions/setup-python@v4

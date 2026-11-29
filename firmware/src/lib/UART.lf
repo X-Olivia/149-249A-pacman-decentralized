@@ -25,6 +25,7 @@ reactor UART {
     =}
     output uwb_out: string
     output bt_out: string
+    output cam_out: string
     input bt_in: string
     timer poll(0, 10 ms)
 
@@ -35,7 +36,7 @@ reactor UART {
     =}
 
     // interrupts kept dropping bytes so I switched to polling.. since data should arrive very frequently this shouldn't be inefficient
-    reaction(poll) -> uwb_out, bt_out {=
+    reaction(poll) -> uwb_out, bt_out, cam_out{=
         while (uart_is_readable(uart0)) {
             buffer[buf_ptr] = uart_getc(uart0);
             if (buffer[buf_ptr] == '\n' || buf_ptr >= MESSAGE_SIZE) {
@@ -43,7 +44,6 @@ reactor UART {
                 buf_ptr = 0;
 
                 // parse the string "use:data" -> "use", "data"
-                printf("%s\n", buffer);
                 char* use = strtok(buffer, ":");
                 char* data = strtok(NULL, "");
                 
@@ -52,6 +52,8 @@ reactor UART {
                         lf_set(uwb_out, data);
                     } else if (strcmp(use, "BT") == 0) {
                         lf_set(bt_out, data);
+                    } else if (strcmp(use, "CAM") == 0) {
+                        lf_set(cam_out, data);
                     }
                 }
                 return;

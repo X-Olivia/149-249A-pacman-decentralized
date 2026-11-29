@@ -1,14 +1,12 @@
-include ../../build_system/make/make.mk
+include ../../../tools/top.mk
+include ../../make.mk
 
 INC += \
   src \
   $(TOP)/hw \
 
 # Example source
-EXAMPLE_SOURCE += \
-  src/main.c \
-  src/usb_descriptors.c \
-
+EXAMPLE_SOURCE += $(wildcard src/*.c)
 SRC_C += $(addprefix $(CURRENT_PATH)/, $(EXAMPLE_SOURCE))
 
-include ../../build_system/make/rules.mk
+include ../../rules.mk

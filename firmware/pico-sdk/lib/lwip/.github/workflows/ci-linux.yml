@@ -3,8 +3,6 @@ name: CI
 on:
   push:
     branches: [master]
-  pull_request:
-    branches: '*'
 
 jobs:
   build:
@@ -17,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v2
     - name: Install deps
       run: sudo apt-get install check ninja-build doxygen
 
@@ -39,7 +37,3 @@ jobs:
     - name: Validate combinations of options
       run: cd contrib/ports/unix/example_app && ./iteropts.sh
 
-    - name: Build the default example app
-      run: |
-        cp contrib/examples/example_app/lwipcfg.h.example contrib/examples/example_app/lwipcfg.h
-        make -C contrib/ports/unix/example_app TESTFLAGS="-Wno-documentation" -j 4

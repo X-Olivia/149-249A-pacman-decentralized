@@ -192,11 +192,7 @@ static void input_pkt(struct netif *netif, const u8_t *data, size_t len)
   struct pbuf *p, *q;
   err_t err;
 
-  if (len > 0xFFFF) {
-    printf("pkt too big (%#zX bytes)\n", len);
-    return;
-  }
-
+  LWIP_ASSERT("pkt too big", len <= 0xFFFF);
   p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
   LWIP_ASSERT("alloc failed", p);
   for(q = p; q != NULL; q = q->next) {
@@ -214,7 +210,6 @@ static void input_pkt(struct netif *netif, const u8_t *data, size_t len)
 
 static void input_pkts(enum lwip_fuzz_type type, struct netif *netif, const u8_t *data, size_t len)
 {
-  size_t packet_nr = 0;
   remfuzz_ptr = data;
   remfuzz_len = len;
 
@@ -229,12 +224,11 @@ static void input_pkts(enum lwip_fuzz_type type, struct netif *netif, const u8_t
 #ifdef LWIP_FUZZ_SYS_NOW
       u32_t external_delay = 0;
 #endif
-      packet_nr++;
       if (type == LWIP_FUZZ_MULTIPACKET_TIME) {
 #ifdef LWIP_FUZZ_SYS_NOW
         /* Extract external delay time from fuzz pool */
         memcpy(&external_delay, remfuzz_ptr, sizeof(u32_t));
-        external_delay = ntohl(external_delay);
+        external_delay = htonl(external_delay);
 #endif
         remfuzz_ptr += sizeof(u32_t);
         remfuzz_len -= sizeof(u32_t);
@@ -242,7 +236,7 @@ static void input_pkts(enum lwip_fuzz_type type, struct netif *netif, const u8_t
       memcpy(&frame_len, remfuzz_ptr, sizeof(u16_t));
       remfuzz_ptr += sizeof(u16_t);
       remfuzz_len -= sizeof(u16_t);
-      frame_len = ntohs(frame_len) & 0x7FF;
+      frame_len = htons(frame_len) & 0x7FF;
       frame_len = LWIP_MIN(frame_len, max_packet_size);
       if (frame_len > remfuzz_len) {
         frame_len = (u16_t)remfuzz_len;
@@ -267,7 +261,7 @@ static void input_pkts(enum lwip_fuzz_type type, struct netif *netif, const u8_t
 #if LWIP_TCP
 static struct altcp_pcb *tcp_client_pcb;  /* a pcb for the TCP client */
 static struct altcp_pcb *tcp_server_pcb;  /* a pcb for the TCP server */
-static u16_t            tcp_remote_port;  /* a TCP port number of the destination */
+static u16_t            tcp_remote_port;  /* a TCP port number of the destionation */
 static u16_t            tcp_local_port;   /* a TCP port number of the local server */
 
 /**
@@ -289,7 +283,7 @@ tcp_app_fuzz_input(struct altcp_pcb *pcb)
     memcpy(&data_len, remfuzz_ptr, sizeof(u16_t));
     remfuzz_ptr += sizeof(u16_t);
     remfuzz_len -= sizeof(u16_t);
-    data_len = ntohs(data_len);
+    data_len = htons(data_len);
     data_len = LWIP_MIN(data_len, max_data_size);
     if (data_len > remfuzz_len) {
       data_len = (u16_t)remfuzz_len;
@@ -492,7 +486,7 @@ udp_app_fuzz_input(struct udp_pcb *pcb, const ip_addr_t *addr, u16_t port)
     memcpy(&data_len, remfuzz_ptr, sizeof(u16_t));
     remfuzz_ptr += sizeof(u16_t);
     remfuzz_len -= sizeof(u16_t);
-    data_len = ntohs(data_len);
+    data_len = htons(data_len);
     data_len = LWIP_MIN(data_len, max_data_size);
     if (data_len > remfuzz_len) {
       data_len = (u16_t)remfuzz_len;
@@ -519,7 +513,7 @@ udp_app_fuzz_input(struct udp_pcb *pcb, const ip_addr_t *addr, u16_t port)
        *     We use udp_send().
        *
        * server:
-       *     The pcb does NOT have information about the destination.
+       *     The pcb does NOT have infomation about the destionation.
        *     We use udp_sendto().
        */
       if (addr == NULL) {
@@ -696,8 +690,8 @@ u32_t lwip_fuzz_rand(void)
   static s32_t state[1] = {0xdeadbeef};
   uint64_t val = state[0] & 0xffffffff;
   val = ((val * 1103515245) + 12345) & 0x7fffffff;
-  state[0] = (s32_t)val;
-  result = (u32_t)val;
+  state[0] = val;
+  result = val;
   return result;
 #endif
 }

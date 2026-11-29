@@ -24,7 +24,7 @@
  * This file is part of the TinyUSB stack.
  */
 
-#include "bsp/board_api.h"
+#include "bsp/board.h"
 #include "board.h"
 #include "msp430.h"
 

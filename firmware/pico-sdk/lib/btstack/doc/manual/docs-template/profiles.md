@@ -20,7 +20,7 @@ The AVRCP profile defines how audio playback on a remote device (e.g. a music ap
 
 The GAP profile defines how devices find each other and establish a
 secure connection for other profiles. As mentioned before, the GAP
-functionality is split between and `hci.h` and `gap.h`. Please check both.
+functionality is split between and . Please check both.
 
 ### Become discoverable
 
@@ -550,9 +550,9 @@ To save on both code space and memory, BTstack does not provide a GATT
 Server implementation. Instead, a textual description of the GATT
 profile is directly converted into a compact internal ATT Attribute
 database by a GATT profile compiler. The ATT protocol server -
-provided by `att_db.h` and `att_server.h` - answers incoming ATT
-requests based on information provided in the compiled database and 
-provides read- and write-callbacks for dynamic attributes.
+implemented by and - answers incoming ATT requests based on information
+provided in the compiled database and provides read- and write-callbacks
+for dynamic attributes.
 
 GATT profiles are defined by a simple textual comma separated value
 (.csv) representation. While the description is easy to read and edit,
@@ -630,10 +630,8 @@ identify a Characteristic without hard-coding the attribute ID, the GATT
 compiler creates a list of defines in the generated \*.h file.
 
 Similar to other protocols, it might be not possible to send any time.
-To send a Notification, you can call *att_server_request_to_send_notification*
-to request a callback, when yuo can send the Notification.
-
-### Deferred Handling of ATT Read / Write Requests
+To send a Notification, you can call *att_server_request_can_send_now*
+to receive a ATT_EVENT_CAN_SEND_NOW event.
 
 If your application cannot handle an ATT Read Request in the *att_read_callback*
 in some situations, you can enable support for this by adding ENABLE_ATT_DELAYED_RESPONSE
@@ -648,78 +646,79 @@ When you've got the data for all requested attributes ready, you can call
 Please keep in mind that there is only one active ATT operation and that it has a 30 second
 timeout after which the ATT server is considered defunct by the GATT Client.
 
-Similarly, you can return ATT_ERROR_WRITE_RESPONSE_PENDING in the *att_write_callback*.
-The ATT Server will not respond to the ATT Client in this case and wait for your code to
-call *att_server_response_ready*, which then triggers the  *att_write_callback* again.
-
-Please have a look at the [ATT Delayed Response example](../examples/examples/#sec:attdelayedresponseExample).
-
 ### Implementing Standard GATT Services {#sec:GATTStandardServices}
 
 Implementation of a standard GATT Service consists of the following 4 steps:
 
-  1. Get the Service specification from Bluetooth SIG
-  2. Find the Service Characteristics table and their properties
-  3. Create .gatt file from Service Characteristics table
+  1. Identify full Service Name
+  2. Use Service Name to fetch XML definition at Bluetooth SIG site and convert into generic .gatt file
+  3. Edit .gatt file to set constant values and exclude unwanted Characteristics
   4. Implement Service server, e.g., battery_service_server.c
 
 Step 1:
 
-All GATT Service specifications can be found [here](https://www.bluetooth.com/specifications/specs/).
+To facilitate the creation of .gatt files for standard profiles defined by the Bluetooth SIG,
+the *tool/convert_gatt_service.py* script can be used. When run without a parameter, it queries the
+Bluetooth SIG website and lists the available Services by their Specification Name, e.g.,
+*org.bluetooth.service.battery_service*.
 
+    $ tool/convert_gatt_service.py
+    Fetching list of services from https://www.bluetooth.com/specifications/gatt/services
+
+    Specification Type                                     | Specification Name            | UUID
+    -------------------------------------------------------+-------------------------------+-----------
+    org.bluetooth.service.alert_notification               | Alert Notification Service    | 0x1811
+    org.bluetooth.service.automation_io                    | Automation IO                 | 0x1815
+    org.bluetooth.service.battery_service                  | Battery Service               | 0x180F
+    ...
+    org.bluetooth.service.weight_scale                     | Weight Scale                  | 0x181D
+
+    To convert a service into a .gatt file template, please call the script again with the requested Specification Type and the output file name
+    Usage: tool/convert_gatt_service.py SPECIFICATION_TYPE [service_name.gatt]
 
 Step 2:
 
-The Service Characteristics table is usually in chapter "Service Characteristics". 
+To convert service into .gatt file, call *tool/convert_gatt_service.py with the requested Specification Type and the output file name.
 
-Let's have a look at an actual example, the [Battery Service Specification v1.0](https://www.bluetooth.org/docman/handlers/downloaddoc.ashx?doc_id=245138).
-In it, we find this:
+    $ tool/convert_gatt_service.py org.bluetooth.service.battery_service battery_service.gatt
+    Fetching org.bluetooth.service.battery_service from
+    https://www.bluetooth.com/api/gatt/xmlfile?xmlFileName=org.bluetooth.service.battery_service.xml
 
-Characteristic | Ref | Mandatory/Optional
----------------|-----|-------------------
-Battery Level  | 3.1 | M
+    Service Battery Service
+    - Characteristic Battery Level - properties ['Read', 'Notify']
+    -- Descriptor Characteristic Presentation Format       - TODO: Please set values
+    -- Descriptor Client Characteristic Configuration
 
-So, the Battery Service has a single mandatory Characteristic.
-
-Characteristic | Broadcast | Read | Write without Response | Write | Notify | Indicate | Signed Write | Reliable Write | Writable Auxiliaries
----------------|-----------|------|------------------------|-------|--------|----------|--------------|----------------|---------
-Battery Level  |      x    |  M   |            x           |  x    |  O     |     x    |      x       |        x       |     x
-
-The Battery Level Characteristic must supports Read and optionally allows for Notifications.
+    Service successfully converted into battery_service.gatt
+    Please check for TODOs in the .gatt file
 
 
 Step 3:
 
-Following the Battery Service v1.0 example, let's create `battery_service.gatt`.
+In most cases, you will need to customize the .gatt file. Please pay attention to the tool output and have a look
+at the generated .gatt file.
 
-BTstack has a list of most GATT Service and Characteristics UUIDs in `src/bluetooth_gatt.h`, which can be used in .gatt files.
+E.g. in the generated .gatt file for the Battery Service
 
-Missing UUIDs can be found in Bluetooth SIG Bitbucket repo:
-- [Service UUIDs](https://bitbucket.org/bluetooth-SIG/public/src/main/assigned_numbers/uuids/service_uuids.yaml)
-- [Characteristic UUIDs](https://bitbucket.org/bluetooth-SIG/public/src/main/assigned_numbers/uuids/characteristic_uuids.yaml)
+    // Specification Type org.bluetooth.service.battery_service
+    // https://www.bluetooth.com/api/gatt/xmlfile?xmlFileName=org.bluetooth.service.battery_service.xml
 
-First we add the Primary Service definition:
+    // Battery Service 180F
+    PRIMARY_SERVICE, ORG_BLUETOOTH_SERVICE_BATTERY_SERVICE
+    CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_BATTERY_LEVEL, DYNAMIC | READ | NOTIFY,
+    // TODO: Characteristic Presentation Format: please set values
+    #TODO CHARACTERISTIC_FORMAT, READ, _format_, _exponent_, _unit_, _name_space_, _description_
+    CLIENT_CHARACTERISTIC_CONFIGURATION, READ | WRITE,
 
-```
-// Battery Service v1.0
-PRIMARY_SERVICE, ORG_BLUETOOTH_SERVICE_BATTERY_SERVICE
-```
-
-Next, we add all Characteristics and map their properties into the format of the .gatt file.
-
-In this example, the Battery Level is dynamic and supports Read and Notification.
-```
-CHARACTERISTIC, ORG_BLUETOOTH_CHARACTERISTIC_BATTERY_LEVEL, DYNAMIC | READ | NOTIFY,
-```
-
-Feel free to take a look at already implemented GATT Service .gatt files in `src/ble/gatt-service/`.
+you could delete the line regarding the CHARACTERISTIC_FORMAT, since it's not required if there is a single instance of the service.
+Please compare the .gatt file against the [Adopted Specifications](https://www.bluetooth.com/specifications/adopted-specifications).
 
 Step 4:
 
 As described [above](#sec:GATTServerProfiles) all read/write requests are handled by the application.
 To implement the new services as a reusable module, it's necessary to get access to all read/write requests related to this service.
 
-For this, the ATT DB allows to register read/write callbacks for a specific handle range with *att_server_register_service_handler()*.
+For this, the ATT DB allows to register read/write callbacks for a specific handle range with *att_server_register_can_send_now_callback()*.
 
 Since the handle range depends on the application's .gatt file, the handle range for Primary and Secondary Services can be queried with *gatt_server_get_get_handle_range_for_service_with_uuid16*.
 
