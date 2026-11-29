@@ -1,15 +1,19 @@
 """Watch a single trial for sanity checks.
 
   python gui.py --seed 3 --fov-deg 90 --arrival-offset 0
+  python gui.py --from-csv results/fov_x_offset/trials.csv --row 1234
 Space = pause, R = restart, N = next seed. Uses the same Trial.step() as
 the experiment, so what you see is what gets measured.
 """
 
 import argparse
+import csv
+import dataclasses
+import itertools
 import math
 import tkinter as tk
 
-from trial import Trial, add_config_args, config_from_args
+from trial import Config, Trial, add_config_args, config_from_args
 
 ONE_SECOND_IN_MS=1000
 CANVAS_PX=700
@@ -116,8 +120,22 @@ def main():
   parser.add_argument("--seed", type=int, default=0)
   parser.add_argument("--playback", type=float, default=1.0,
                       help="speed multiplier (default %(default)s)")
+  parser.add_argument("--from-csv", metavar="TRIALS_CSV",
+                      help="replay a trial from a results trials.csv "
+                           "(overrides the config flags and --seed)")
+  parser.add_argument("--row", type=int, default=0,
+                      help="data row of --from-csv to replay, 0-based")
   args = parser.parse_args()
-  GUI(config_from_args(args), args.seed, playback=args.playback).run()
+
+  if args.from_csv:
+    with open(args.from_csv) as f:
+      row = next(itertools.islice(csv.DictReader(f), args.row, None))
+    config = Config(**{field.name: float(row[field.name])
+                       for field in dataclasses.fields(Config)})
+    seed = int(row["seed"])
+  else:
+    config, seed = config_from_args(args), args.seed
+  GUI(config, seed, playback=args.playback).run()
 
 
 if __name__ == "__main__":
