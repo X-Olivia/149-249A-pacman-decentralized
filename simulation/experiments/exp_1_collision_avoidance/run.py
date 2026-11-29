@@ -33,6 +33,20 @@ SWEEPS = {
     "fov_deg": frange(40, 120, 5),            # 17 values
     "arrival_offset": frange(0, 0.5, 0.05),     # 11 values
   },
+  "range_x_reaction_low_fov": {
+    "max_range": frange(10, 100, 10),         # 10 values
+    "reaction_time": frange(0, 0.5, 0.05),    # 11 values
+  },
+  "range_x_reaction_high_fov": {
+    "max_range": frange(10, 100, 10),         # 10 values
+    "reaction_time": frange(0, 0.5, 0.05),    # 11 values
+  },
+}
+
+# Per-sweep overrides of the baseline for fields that aren't swept.
+FIXED = {
+  "range_x_reaction_low_fov": {"fov_deg": 55.0, "arrival_offset": 0.3},
+  "range_x_reaction_high_fov": {"fov_deg": 100.0, "arrival_offset": 0.3},
 }
 
 RESULTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -65,8 +79,10 @@ def main():
   args = parser.parse_args()
 
   sweep = SWEEPS[args.sweep]
+  fixed = FIXED.get(args.sweep, {})
+  base = dataclasses.replace(Config(), **fixed)
   names = list(sweep)
-  configs = [dataclasses.replace(Config(), **dict(zip(names, values)))
+  configs = [dataclasses.replace(base, **dict(zip(names, values)))
              for values in itertools.product(*sweep.values())]
   jobs = [(config, seed) for config in configs for seed in range(args.reps)]
 
@@ -91,7 +107,8 @@ def main():
   meta = {
     "sweep": args.sweep,
     "swept": sweep,
-    "baseline": dataclasses.asdict(Config()),
+    "fixed": fixed,  # overrides of the default baseline for this sweep
+    "baseline": dataclasses.asdict(base),  # values of every non-swept field
     "reps": args.reps,
     "seeds": f"0..{args.reps - 1} for every configuration",
     "trials": len(jobs),
