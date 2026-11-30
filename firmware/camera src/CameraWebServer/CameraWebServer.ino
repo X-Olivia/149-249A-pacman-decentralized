@@ -20,7 +20,15 @@ const char *password = "t8u5p9ike7ga";
 
 void startCameraServer();
 void setupLedFlash();
-BlobDetector blob(color_RGB565(31, 0, 0), 25, 25, true, true);
+
+BlobDetector blob;
+color_RGB565 BlobDetector::trackColor = color_RGB565(31, 0, 0); 
+int BlobDetector::hThreshold = 20;
+int BlobDetector::sThreshold = 20;
+int BlobDetector::vThreshold = 20;
+int BlobDetector::distThreshold = 25;
+bool BlobDetector::mask = true;
+bool BlobDetector::rectangle = true;
 
 void setup_camera(camera_config_t* config){
   config->ledc_channel = LEDC_CHANNEL_0;

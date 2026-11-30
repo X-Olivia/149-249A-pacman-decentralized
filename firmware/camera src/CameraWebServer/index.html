@@ -402,10 +402,22 @@
                             <input type="range" id="distance_threshold" min="1" max="50" value="10" class="default-action">
                             <div class="range-max">50</div>
                         </div>
-                        <div class="input-group" id="color_threshold-group">
-                            <label title="Set the maximum distance a pixel can be to be considered the target color" for="color_threshold">Color Threshold</label>
+                        <div class="input-group" id="hue_threshold-group">
+                            <label title="Set the maximum hue difference a pixel can have from the target color" for="hue_threshold">Hue Threshold</label>
                             <div class="range-min">1</div>
-                            <input type="range" id="color_threshold" min="1" max="50" value="10" class="default-action">
+                            <input type="range" id="hue_threshold" min="1" max="50" value="10" class="default-action">
+                            <div class="range-max">50</div>
+                        </div>
+                        <div class="input-group" id="saturation_threshold-group">
+                            <label title="Set the maximum saturation difference a pixel can have from the target color" for="saturation_threshold">Saturation Threshold</label>
+                            <div class="range-min">1</div>
+                            <input type="range" id="saturation_threshold" min="1" max="50" value="10" class="default-action">
+                            <div class="range-max">50</div>
+                        </div>
+                        <div class="input-group" id="value_threshold-group">
+                            <label title="Set the maximum lightness difference a pixel can have from the target color" for="value_threshold">Value Threshold</label>
+                            <div class="range-min">1</div>
+                            <input type="range" id="value_threshold" min="1" max="50" value="10" class="default-action">
                             <div class="range-max">50</div>
                         </div>
                         <div class="input-group" id="mask-group">

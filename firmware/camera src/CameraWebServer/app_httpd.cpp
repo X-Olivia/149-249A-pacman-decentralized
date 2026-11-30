@@ -404,12 +404,15 @@ static esp_err_t cmd_handler(httpd_req_t *req) {
   } else if (!strcmp(variable, "ae_level")) {
     res = s->set_ae_level(s, val);
   } 
-  
   // Blob settings
   else if (!strcmp(variable, "distance_threshold")) {
     res = blob.setDistThreshold(val);
-  } else if (!strcmp(variable, "color_threshold")) {
-    res = blob.setThreshold(val);
+  } else if (!strcmp(variable, "hue_threshold")) {
+    res = blob.setHThreshold(val);
+  } else if (!strcmp(variable, "saturation_threshold")) {
+    res = blob.setSThreshold(val);
+  } else if (!strcmp(variable, "value_threshold")) {
+    res = blob.setVThreshold(val);
   } else if (!strcmp(variable, "mask")) {
     res = blob.setMask(val);
   } else if (!strcmp(variable, "rectangle")) {
@@ -509,7 +512,9 @@ static esp_err_t status_handler(httpd_req_t *req) {
   p += snprintf(p, end - p, "\"dcw\":%u,", s->status.dcw);
   p += snprintf(p, end - p, "\"colorbar\":%u", s->status.colorbar);
   p += snprintf(p, end - p, "\"distance_threshold\":%u", blob.getDistThreshold());
-  p += snprintf(p, end - p, "\"color_threshold\":%u", blob.getThreshold());
+  p += snprintf(p, end - p, "\"hue_threshold\":%u", blob.getHThreshold());
+  p += snprintf(p, end - p, "\"saturation_threshold\":%u", blob.getSThreshold());
+  p += snprintf(p, end - p, "\"value_threshold\":%u", blob.getVThreshold());
   p += snprintf(p, end - p, "\"mask\":%u", blob.getMask());
   p += snprintf(p, end - p, "\"rectangle\":%u", blob.getRectangle());
   p += snprintf(p, end - p, "\"target_color\":%u", blob.getTrackColor());

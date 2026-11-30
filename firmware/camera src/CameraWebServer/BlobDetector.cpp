@@ -2,17 +2,12 @@
 
 // Color ----------------------------------------------------------------------------------------------------------->
 
-color_RGB565 BlobDetector::trackColor;
-int BlobDetector::threshold = 0;
-int BlobDetector::distThreshold = 0;
-bool BlobDetector::rectangle = true;
-bool BlobDetector::mask = true;
-
 color_RGB565::color_RGB565(int i_r, int i_g, int i_b){
   r = std::max(std::min(i_r, 31),0);
   g = std::max(std::min(i_g, 63),0);
   b = std::max(std::min(i_b, 31),0);
   bits = ((g << 13) & (0b111 < 13)) | b << 8 | r << 3 | (g >> 3);
+  _toHsv(bits, h, s, v);
 }
 
 // r: 32, g: 64 b: 32
@@ -24,27 +19,11 @@ color_RGB565::color_RGB565(uint16_t pixel){
   g = ((b0 << 3) & 0b00111000) | ((b1 >> 5) & 0b00000111);
   b = b1 & 0b00011111;
   bits = pixel;
-}
-
-// int color_RGB565::distSq(const color_RGB565 &color1, const color_RGB565 &color2){
-//   int dr = color1.r - color2.r;
-//   int dg = color1.g - color2.g;
-//   int db = color1.b - color2.b;
-//   return dr * dr + dg * dg + db * db;
-// }
-
-int color_RGB565::distSq(const color_RGB565 &color1, const color_RGB565 &color2){
-  int h1, h2, s1, s2, l1, l2;
-  color1.toHsl(h1, s1, l1);
-  color2.toHsl(h2, s2, l2);
-  int dh = h1 - h2;
-  int ds = s1 - s2;
-  int dl = l1 - l2;
-  return dh * dh + ds * ds + dl * dl;
+  _toHsv(bits, h, s, v);
 }
 
 // convert a single pixel
-void color_RGB565::toHsl(int& h, int& s, int& l) const {
+void color_RGB565::_toHsv(uint16_t pixel, int& h, int& s, int& v) const{
   uint8_t b0 = bits & 0xFF;
   uint8_t b1 = (bits >> 8) & 0xFF;
   // all 64 bits
@@ -68,8 +47,8 @@ void color_RGB565::toHsl(int& h, int& s, int& l) const {
   }
   if (h < 0) h += 360;
 
-  l = (cmax + cmin) >> 1;
-  s = (d == 0) ? 0 : (d * 100) / (63 - std::abs(cmax + cmin - 63));
+  v = cmax;
+  s = (cmax == 0) ? 0 : (d * 100) / cmax;
 }
 
 // Blob ----------------------------------------------------------------------------------------------------------->
@@ -107,12 +86,7 @@ bool Blob::isNear(int x, int y) const {
 
 // Blob detector ----------------------------------------------------------------------------------------------------------->
 
-BlobDetector::BlobDetector(color_RGB565 i_trackColor, int i_threshold, int i_distThreshold, bool i_mask, bool i_rectangle){
-  trackColor = i_trackColor;
-  threshold = i_threshold;
-  distThreshold = i_distThreshold;
-  rectangle = i_rectangle;
-  mask = i_mask;
+BlobDetector::BlobDetector(){
 }
 
 // assumes frame is RGB565
@@ -121,8 +95,21 @@ int BlobDetector::setTrackColor(uint16_t color){
   return 0;
 }
 
-int BlobDetector::setThreshold(int i_threshold){
-  threshold = i_threshold;
+int BlobDetector::setHThreshold(int i_hThreshold)
+{
+  hThreshold = i_hThreshold;
+  return 0;
+}
+
+int BlobDetector::setSThreshold(int i_sThreshold)
+{
+  sThreshold = i_sThreshold;
+  return 0;
+}
+
+int BlobDetector::setVThreshold(int i_vThreshold)
+{
+  vThreshold = i_vThreshold;  
   return 0;
 }
 
@@ -148,9 +135,19 @@ int BlobDetector::getTrackColor()
   return trackColor.bits;
 }
 
-int BlobDetector::getThreshold()
+int BlobDetector::getHThreshold()
 {
-  return threshold;
+    return hThreshold;
+}
+
+int BlobDetector::getSThreshold()
+{
+    return sThreshold;
+}
+
+int BlobDetector::getVThreshold()
+{
+    return vThreshold;
 }
 
 int BlobDetector::getDistThreshold()
@@ -176,14 +173,8 @@ int BlobDetector::detectBlobs(camera_fb_t* frame, std::vector<Blob> &currentBlob
     if within the threshold, check if the blob is near the current blobs. 
       If true, then add pixel to blob. 
       Else, create a new blob and add it inside the new blob
-
-    To be improved: 
-    1) we can turn the image hsl, then check for threshold. Right now, we dont convert to hsl, so our threshold isnt very color accurate
-    2) The center is unweighted, so if the colors are unevenly detected, bad stuff could happen (a lot of jitter in the angle)
-    3) Its annoying to tweak and recompile the thresholds. Would be good to have a tool to change it
     
   */
-  const int thresholdSq = threshold * threshold;
   const int distThresholdSq = distThreshold * distThreshold;
   const int width = frame->width;
   const int height = frame->height;
@@ -193,11 +184,11 @@ int BlobDetector::detectBlobs(camera_fb_t* frame, std::vector<Blob> &currentBlob
     int rowOffset = y * width;
     for (int x = 0; x < width; x++ ) {
       int idx = rowOffset + x; // each pix 2 bytes
-      // What is current color
-      
-      int dSq = color_RGB565::distSq(color_RGB565(pixels[idx]), trackColor);
-      
-      if (dSq < thresholdSq) {
+      color_RGB565 pixel = color_RGB565(pixels[idx]);
+      int dh = abs(pixel.h - trackColor.h);
+      int ds = abs(pixel.s - trackColor.s);
+      int dv = abs(pixel.v - trackColor.v);
+      if (dh < hThreshold && ds < sThreshold && dv < vThreshold) {
         if (mask){
           pixels[idx] = trackColor.bits;
         }

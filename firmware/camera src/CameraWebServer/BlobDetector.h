@@ -9,19 +9,23 @@
 #include <vector>
 
 struct color_RGB565 {
+public:
     int r;
     int g; 
     int b;
+    int h;
+    int s; 
+    int v;
     uint16_t bits;
-    color_RGB565() = default;
-    color_RGB565(int i_r, int i_g, int i_b);
     // r: 32, g: 64 b: 32
     // format: 1: gggbbbbb 0: rrrrrggg
+    color_RGB565() = default;
+    color_RGB565(int i_r, int i_g, int i_b);
     color_RGB565(uint16_t pixel);
-    static int distSq(const color_RGB565 &color1, const color_RGB565 &color2);
 
+private:
     // convert a single pixel
-    void toHsl(int& h, int& s, int& l) const;
+    void _toHsv(uint16_t pixel, int& h, int& s, int& v) const;
 };
 
 class Blob {
@@ -53,28 +57,34 @@ public:
 class BlobDetector{
 public:
     static color_RGB565 trackColor; 
-    static int threshold;
+    static int hThreshold;
+    static int sThreshold;
+    static int vThreshold;
     static int distThreshold;
     static bool mask;
     static bool rectangle;
 
-    BlobDetector(color_RGB565 i_trackColor, int i_threshold, int i_distThreshold, bool i_mask, bool i_rectangle);
+    BlobDetector();
 
     // assumes frame is RGB565
     int setTrackColor(uint16_t color);
-    int setThreshold(int i_threshold);
+    int setHThreshold(int i_hThreshold);
+    int setSThreshold(int i_sThreshold);
+    int setVThreshold(int i_vThreshold);
     int setDistThreshold(int i_dist_threshold);
     int setRectangle(bool i_rectangle);
     int setMask(bool i_mask);
 
     int getTrackColor();
-    int getThreshold();
+    int getHThreshold();
+    int getSThreshold();
+    int getVThreshold();
     int getDistThreshold();
     int getRectangle();
     int getMask();
 
     int detectBlobs(camera_fb_t* frame, std::vector<Blob> &currentBlobs);
-    private:
+private:
     void _removeSmallBlobs(std::vector<Blob> &currentBlobs);
     int _getHeaviestBlob(std::vector<Blob> &currentBlobs);
 
