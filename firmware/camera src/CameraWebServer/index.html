@@ -425,7 +425,7 @@
                         <div class="input-group" id="target_color-group">
                             <label title="Set target color" for="target_color-group">Target color</label>
                             <span id="target_color-group_val" style="margin-right: 10px;">#ff0000</span>
-                            <input type="color" id="target_color" value="#ff0000" class="default-action" oninput="document.getElementById('target_color-group_val').textContent = this.value">
+                            <input type="color" id="target_color" value="#ff0000" class="default-action" oninput="document.getElementById('target_color-group_val').textContent = RGB888toRGB565(this.value)">
                         </div>
 
 
@@ -736,6 +736,16 @@
             </div>
         </section>
         <script>
+function RGB888toRGB565 (value) {
+    let intValue = parseInt(value.slice(1), 16)
+    let R = (intValue >> 19) & 0b11111;
+    let G = (intValue >> 10) & 0b111111;
+    let B = (intValue >> 3) & 0b11111;
+
+    // format: gggbbbbb rrrrrggg
+    return ((G & 0b000111) << 13) | (B << 8) | (R << 3) | ((G & 0b111000) >> 3);
+}
+
 document.addEventListener('DOMContentLoaded', function (event) {
   var baseHost = document.location.origin
   var streamUrl = baseHost + ':81'
@@ -954,23 +964,28 @@ document.addEventListener('DOMContentLoaded', function (event) {
       updateConfig(el);
     } 
   }
-
+//   For all with default-action class
+// send url to the server with /control query
   function updateConfig (el) {
     let value
     switch (el.type) {
-      case 'checkbox':
-        value = el.checked ? 1 : 0
-        break
-      case 'range':
-      case 'select-one':
-        value = el.value
-        break
-      case 'button':
-      case 'submit':
-        value = '1'
-        break
-      default:
-        return
+        case 'checkbox':
+            value = el.checked ? 1 : 0
+            break
+        case 'range':
+        case 'select-one':
+            value = el.value
+            break
+        case 'button':
+        case 'submit':
+            value = '1'
+            break
+        // Color: convert to RGB565
+        case 'color':
+            value = RGB888toRGB565(el.value)
+            break
+        default:
+            return
     }
 
     const query = `${baseHost}/control?var=${el.id}&val=${value}`
@@ -1075,6 +1090,7 @@ document.addEventListener('DOMContentLoaded', function (event) {
     .forEach(el => {
       el.onchange = () => updateConfig(el)
     })
+    document.getElementById('target_color').dispatchEvent(new Event('input'));
 })
 
         </script>

@@ -24,7 +24,8 @@
 #include "board_config.h"
 #include <stdlib.h>
 #include <stdint.h>
-#include "BlobDetector.cpp"
+#include "BlobDetector.h"
+extern BlobDetector blob;
 
 #if defined(ARDUINO_ARCH_ESP32) && defined(CONFIG_ARDUHAL_ESP_LOG)
 #include "esp32-hal-log.h"
@@ -220,7 +221,6 @@ static esp_err_t stream_handler(httpd_req_t *req) {
   size_t _jpg_buf_len = 0;
   uint8_t *_jpg_buf = NULL;
   char *part_buf[128];
-  BlobDetector blob(color_RGB565(31, 0, 0));
 
   static int64_t last_frame = 0;
   if (!last_frame) {
@@ -310,6 +310,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
   return res;
 }
 //=================================================================================================================================================================================>
+//===PARSE DEFAULT==============================================================================================================================================================================>
 static esp_err_t parse_get(httpd_req_t *req, char **obuf) {
   char *buf = NULL;
   size_t buf_len = 0;
@@ -351,6 +352,7 @@ static esp_err_t cmd_handler(httpd_req_t *req) {
   sensor_t *s = esp_camera_sensor_get();
   int res = 0;
 
+  // Camera settings
   if (!strcmp(variable, "framesize")) {
     if (s->pixformat == PIXFORMAT_JPEG) {
       res = s->set_framesize(s, (framesize_t)val);
@@ -401,6 +403,19 @@ static esp_err_t cmd_handler(httpd_req_t *req) {
     res = s->set_wb_mode(s, val);
   } else if (!strcmp(variable, "ae_level")) {
     res = s->set_ae_level(s, val);
+  } 
+  
+  // Blob settings
+  else if (!strcmp(variable, "distance_threshold")) {
+    res = blob.setDistThreshold(val);
+  } else if (!strcmp(variable, "color_threshold")) {
+    res = blob.setThreshold(val);
+  } else if (!strcmp(variable, "mask")) {
+    res = blob.setMask(val);
+  } else if (!strcmp(variable, "rectangle")) {
+    res = blob.setRectangle(val);
+  } else if (!strcmp(variable, "target_color")) {
+    res = blob.setTrackColor(val);
   }
   #if defined(LED_GPIO_NUM)
     else if (!strcmp(variable, "led_intensity")) {
@@ -422,7 +437,7 @@ static esp_err_t cmd_handler(httpd_req_t *req) {
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   return httpd_resp_send(req, NULL, 0);
 }
-
+//=================================================================================================================================================================================>
 //===WHEN SERVER STARTS==============================================================================================================================================================================>
 // sends all the status info
 static int print_reg(char *p, char *end, sensor_t *s, uint16_t reg, uint32_t mask) {
@@ -493,6 +508,11 @@ static esp_err_t status_handler(httpd_req_t *req) {
   p += snprintf(p, end - p, "\"vflip\":%u,", s->status.vflip);
   p += snprintf(p, end - p, "\"dcw\":%u,", s->status.dcw);
   p += snprintf(p, end - p, "\"colorbar\":%u", s->status.colorbar);
+  p += snprintf(p, end - p, "\"distance_threshold\":%u", blob.getDistThreshold());
+  p += snprintf(p, end - p, "\"color_threshold\":%u", blob.getThreshold());
+  p += snprintf(p, end - p, "\"mask\":%u", blob.getMask());
+  p += snprintf(p, end - p, "\"rectangle\":%u", blob.getRectangle());
+  p += snprintf(p, end - p, "\"target_color\":%u", blob.getTrackColor());
   #if defined(LED_GPIO_NUM)
     p += snprintf(p, end - p, ",\"led_intensity\":%u", led_duty);
   #else
@@ -671,13 +691,7 @@ static esp_err_t index_handler(httpd_req_t *req) {
   httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
   sensor_t *s = esp_camera_sensor_get();
   if (s != NULL) {
-    if (s->id.PID == OV3660_PID) {
-      return httpd_resp_send(req, (const char *)index_ov3660_html_gz, index_ov3660_html_gz_len);
-    } else if (s->id.PID == OV5640_PID) {
-      return httpd_resp_send(req, (const char *)index_ov5640_html_gz, index_ov5640_html_gz_len);
-    } else {
-      return httpd_resp_send(req, (const char *)index_ov2640_html_gz, index_ov2640_html_gz_len);
-    }
+    return httpd_resp_send(req, (const char *)index_ov2640_html_gz, index_ov2640_html_gz_len);
   } else {
     log_e("Camera sensor not found");
     return httpd_resp_send_500(req);

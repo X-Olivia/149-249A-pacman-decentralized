@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include "esp_camera.h"
 #include <WiFi.h>
+#include "BlobDetector.h"
+
 
 #define RX_PIN 3
 #define TX_PIN 1
@@ -13,11 +15,12 @@
 // ===========================
 // Enter your WiFi credentials
 // ===========================
-const char *ssid = "ATTgcCWMjB";
-const char *password = "t8u5p9ike7ga";
+const char *ssid = "***";
+const char *password = "***";
 
 void startCameraServer();
 void setupLedFlash();
+BlobDetector blob(color_RGB565(31, 0, 0), 25, 25, true, true);
 
 void setup_camera(camera_config_t* config){
   config->ledc_channel = LEDC_CHANNEL_0;
@@ -120,6 +123,7 @@ void setup_wifi(){
 
 void setup() {
   Serial.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
+  // Serial.begin(115200);
 
   camera_config_t config; // must live in setup, otherwise overflow
   setup_camera(&config);
