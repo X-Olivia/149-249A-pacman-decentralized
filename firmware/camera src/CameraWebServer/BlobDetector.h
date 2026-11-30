@@ -21,7 +21,7 @@ struct color_RGB565 {
     static int distSq(const color_RGB565 &color1, const color_RGB565 &color2);
 
     // convert a single pixel
-    static void toHsl(uint16_t pixel);
+    void toHsl(int& h, int& s, int& l) const;
 };
 
 class Blob {

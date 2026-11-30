@@ -15,8 +15,8 @@
 // ===========================
 // Enter your WiFi credentials
 // ===========================
-const char *ssid = "***";
-const char *password = "***";
+const char *ssid = "ATTgcCWMjB";
+const char *password = "t8u5p9ike7ga";
 
 void startCameraServer();
 void setupLedFlash();

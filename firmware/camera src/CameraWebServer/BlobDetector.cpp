@@ -26,17 +26,27 @@ color_RGB565::color_RGB565(uint16_t pixel){
   bits = pixel;
 }
 
+// int color_RGB565::distSq(const color_RGB565 &color1, const color_RGB565 &color2){
+//   int dr = color1.r - color2.r;
+//   int dg = color1.g - color2.g;
+//   int db = color1.b - color2.b;
+//   return dr * dr + dg * dg + db * db;
+// }
+
 int color_RGB565::distSq(const color_RGB565 &color1, const color_RGB565 &color2){
-  int dr = color1.r - color2.r;
-  int dg = color1.g - color2.g;
-  int db = color1.b - color2.b;
-  return dr * dr + dg * dg + db * db;
+  int h1, h2, s1, s2, l1, l2;
+  color1.toHsl(h1, s1, l1);
+  color2.toHsl(h2, s2, l2);
+  int dh = h1 - h2;
+  int ds = s1 - s2;
+  int dl = l1 - l2;
+  return dh * dh + ds * ds + dl * dl;
 }
 
 // convert a single pixel
-void color_RGB565::toHsl(uint16_t pixel) {
-  uint8_t b0 = pixel & 0xFF;
-  uint8_t b1 = (pixel >> 8) & 0xFF;
+void color_RGB565::toHsl(int& h, int& s, int& l) const {
+  uint8_t b0 = bits & 0xFF;
+  uint8_t b1 = (bits >> 8) & 0xFF;
   // all 64 bits
   int r = (b0 >> 2) & 0b00111110;
   int g = ((b0 << 3) & 0b00111000) | ((b1 >> 5) & 0b00000111);
@@ -46,7 +56,7 @@ void color_RGB565::toHsl(uint16_t pixel) {
   int cmin = std::min({r, g, b});
   int d = cmax - cmin;
 
-  int h = 0;
+  h = 0;
   if (d != 0) {
     if (cmax == r) {
       h = (60 * (g - b)) / d;
@@ -58,8 +68,8 @@ void color_RGB565::toHsl(uint16_t pixel) {
   }
   if (h < 0) h += 360;
 
-  int l = (cmax + cmin) >> 1;
-  int s = (d == 0) ? 0 : (d * 100) / (63 - std::abs(cmax + cmin - 63));
+  l = (cmax + cmin) >> 1;
+  s = (d == 0) ? 0 : (d * 100) / (63 - std::abs(cmax + cmin - 63));
 }
 
 // Blob ----------------------------------------------------------------------------------------------------------->
