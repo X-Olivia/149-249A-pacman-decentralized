@@ -510,13 +510,13 @@ static esp_err_t status_handler(httpd_req_t *req) {
   p += snprintf(p, end - p, "\"hmirror\":%u,", s->status.hmirror);
   p += snprintf(p, end - p, "\"vflip\":%u,", s->status.vflip);
   p += snprintf(p, end - p, "\"dcw\":%u,", s->status.dcw);
-  p += snprintf(p, end - p, "\"colorbar\":%u", s->status.colorbar);
-  p += snprintf(p, end - p, "\"distance_threshold\":%u", blob.getDistThreshold());
-  p += snprintf(p, end - p, "\"hue_threshold\":%u", blob.getHThreshold());
-  p += snprintf(p, end - p, "\"saturation_threshold\":%u", blob.getSThreshold());
-  p += snprintf(p, end - p, "\"value_threshold\":%u", blob.getVThreshold());
-  p += snprintf(p, end - p, "\"mask\":%u", blob.getMask());
-  p += snprintf(p, end - p, "\"rectangle\":%u", blob.getRectangle());
+  p += snprintf(p, end - p, "\"colorbar\":%u,", s->status.colorbar);
+  p += snprintf(p, end - p, "\"distance_threshold\":%u,", blob.getDistThreshold());
+  p += snprintf(p, end - p, "\"hue_threshold\":%u,", blob.getHThreshold());
+  p += snprintf(p, end - p, "\"saturation_threshold\":%u,", blob.getSThreshold());
+  p += snprintf(p, end - p, "\"value_threshold\":%u,", blob.getVThreshold());
+  p += snprintf(p, end - p, "\"mask\":%u,", blob.getMask());
+  p += snprintf(p, end - p, "\"rectangle\":%u,", blob.getRectangle());
   p += snprintf(p, end - p, "\"target_color\":%u", blob.getTrackColor());
   #if defined(LED_GPIO_NUM)
     p += snprintf(p, end - p, ",\"led_intensity\":%u", led_duty);

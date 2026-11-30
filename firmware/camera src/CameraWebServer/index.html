@@ -758,6 +758,19 @@ function RGB888toRGB565 (value) {
     return ((G & 0b000111) << 13) | (B << 8) | (R << 3) | ((G & 0b111000) >> 3);
 }
 
+function RGB565toRGB888(value) {
+    let R = (value >> 3) & 0b11111;
+    let G = ((value & 0b00000111) << 3) | ((value >> 13) & 0b000111);
+    let B = (value >> 8) & 0b11111;
+
+    R = (R << 3) | (R >> 2);
+    G = (G << 2) | (G >> 4);
+    B = (B << 3) | (B >> 2);
+
+    let intValue = (R << 16) | (G << 8) | B;
+    return "#" + intValue.toString(16).padStart(6, "0");
+}
+
 document.addEventListener('DOMContentLoaded', function (event) {
   var baseHost = document.location.origin
   var streamUrl = baseHost + ':81'
@@ -964,16 +977,17 @@ document.addEventListener('DOMContentLoaded', function (event) {
     updateRemote = updateRemote == null ? true : updateRemote
     let initialValue
     if (el.type === 'checkbox') {
-      initialValue = el.checked
-      value = !!value
-      el.checked = value
+        initialValue = el.checked
+        value = !!value
+        el.checked = value
+    } else if (el.type === 'color') {
+        el.value = RGB565toRGB888(value)
     } else {
-      initialValue = el.value
-      el.value = value
+        initialValue = el.value
+        el.value = value
     }
-
     if (updateRemote && initialValue !== value) {
-      updateConfig(el);
+    updateConfig(el);
     } 
   }
 //   For all with default-action class
