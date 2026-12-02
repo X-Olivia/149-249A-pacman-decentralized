@@ -1,0 +1,264 @@
+target C {
+  platform: {
+    name: "rp2040",
+    board: "pololu_3pi_2040_robot"
+  },
+  single-threaded: true
+}
+
+import Display from "lib/Display.lf"
+import Motors from "lib/Motors.lf"
+import Line from "lib/Line.lf"
+import Bluetooth from "lib/Bluetooth.lf"
+import UART from "lib/UART.lf"
+
+reactor Robot {
+  /*
+    Todo: 
+    Rotate based on available paths array
+    Rotate relative to player
+
+  */
+  preamble {=
+    #include <stdbool.h>
+    #define MIN_POWER 0.01f
+    #define MAX_POWER 0.20f
+    #define NUM_IR_SENSORS 5
+    #define DEFAULT_POWER 0.1f
+
+    #define THRESHOLD_BLACK 200
+
+    #define K_P (0.04f/2.0f)
+    #define K_D (K_P * 12)
+    #define SET_MOTORS(lp, rp) set_motors(motor.left_power, motor.right_power, (lp), (rp))
+
+    float _clamp(float v) {
+      return fminf(MAX_POWER, fmaxf(MIN_POWER, v));
+    }  
+
+    float _weighted_sum(uint16_t *inputs, float *weights, int n) {
+      float sum = 0.0f;
+      for (int i = 0; i < n; i++) {
+        sum += ((float)inputs[i] * weights[i]);
+      }
+      return sum;
+    }
+
+    float _compute_err(uint16_t *ir_vals) {
+      float multiplier = (1000.0f - ir_vals[2])/1000.0f + 1;
+      float weights_biased[] = { -2.0f, -multiplier, 0.0f, multiplier, 2.0f };
+      float weights_equal[] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+      float err = _weighted_sum(ir_vals, weights_biased, NUM_IR_SENSORS) / \
+        (_weighted_sum(ir_vals, weights_equal, NUM_IR_SENSORS) + 1);
+      return err;
+    }
+
+    bool is_front_black(uint16_t *ir_vals) {
+        return (ir_vals[2] > THRESHOLD_BLACK);
+    }
+
+    bool is_left_black(uint16_t *ir_vals) {
+        return (ir_vals[0] > THRESHOLD_BLACK);
+    }
+
+    bool is_right_black(uint16_t *ir_vals) {
+        return (ir_vals[4] > THRESHOLD_BLACK);
+    }
+
+    // turn following
+    // Here for simplicity. For future controls, while the robot moves, it will update a possible_paths[] array, to show whether it could turn at all
+    bool is_turn(uint16_t *ir_vals) {
+      return is_left_black(ir_vals) || is_right_black(ir_vals);
+    }
+
+    bool left_turn_possible(uint16_t *ir_vals) {
+      return is_left_black(ir_vals);
+    }
+    bool right_turn_possible(uint16_t *ir_vals) {
+      return is_right_black(ir_vals);
+    }
+    bool front_possible(uint16_t *ir_vals) {
+      return is_front_black(ir_vals);
+    }
+
+  =}
+
+  motor = new Motors()
+
+  line = new Line()
+  disp = new Display()
+  uart = new UART()
+  bt = new Bluetooth()
+  uart.bt_out->bt.uart_data
+
+  timer t(0, 20 ms)
+  state count: int = 0
+  logical action clear
+
+  state leftPower: float = 0
+  state rightPower: float = 0
+
+  state detectedLeft: bool = false
+  state detectedRight: bool = false
+  state detectedMiddle: bool = false
+  state availablePaths: bool[4]
+
+  state err_prev: float = 0.0
+  state last_cmd: char = ' '
+
+  reaction(bt.cmd) {=
+      self->last_cmd = bt.cmd->value;
+  =}
+  reaction(t) -> line.trigger {=
+    lf_set(line.trigger, true);
+  =}
+
+  // States: self->err_prev
+  method compute_pd(ir_vals: uint16_t*): float {=
+    float err_curr = _compute_err(ir_vals);
+    float P = K_P * err_curr;
+    float D = K_D * (err_curr - self->err_prev);
+    self->err_prev = err_curr;
+    return P + D; // this is the correction value    
+  =}
+
+  // Outputs: motor.left_power and motor.right_power
+  // States: self->leftPower, self->rightPower
+  method set_motors(left_motor: _motors_left_power_t*, right_motor: _motors_right_power_t*, left_power: float, right_power: float) {=
+    int leftSign = (left_power > 0) - (left_power < 0);
+    int rightSign = (right_power > 0) - (right_power < 0);
+    self->leftPower = _clamp(fabs(left_power));
+    self->rightPower = _clamp(fabs(right_power));
+    lf_set(left_motor, leftSign * self->leftPower);
+    lf_set(right_motor, rightSign * self->rightPower);
+  =}
+  
+  initial mode CALIBRATE {
+    timer seconds(0, 1 s)  // Timer used to display seconds.
+    timer end_calibration(5 s)
+    reaction(startup) -> motor.left_power, motor.right_power, disp.line0, disp.line1, disp.line2 {=
+      lf_set(motor.left_power, 0);
+      lf_set(motor.right_power, 0);
+      lf_set(disp.line0, "CALIBRATING");
+      lf_set(disp.line1, "Roll robot over");
+      lf_set(disp.line2, "light and dark.");
+    =}
+
+    reaction(seconds) -> disp.line3 {=
+      static char buf[17];
+      snprintf(buf, 17, "time:%8d s", self->count++);
+      lf_set(disp.line3, buf);
+    =}
+
+    reaction(end_calibration) -> reset(DRIVING), line.calibrate, motor.left_power, motor.right_power {=
+      lf_set(line.calibrate, false);
+      lf_set_mode(DRIVING);
+    =}
+  }
+
+  reaction(line.reflect) {=
+    self->availablePaths[0] = front_possible(line.reflect->value);
+    self->availablePaths[1] = left_turn_possible(line.reflect->value);
+    self->availablePaths[2] = true;
+    self->availablePaths[3] = right_turn_possible(line.reflect->value);
+  =}
+
+  mode DRIVING {
+    reaction(reset) -> motor.left_power, motor.right_power {=
+      self->detectedLeft = self->detectedRight = false;
+      SET_MOTORS(DEFAULT_POWER, DEFAULT_POWER);
+    =}
+    reaction(line.reflect) -> reset(INTERSECTION), clear, motor.left_power, motor.right_power {=
+      if (is_turn(line.reflect->value)) {
+        lf_set_mode(INTERSECTION);
+        return;
+      }
+      float correction = compute_pd(line.reflect->value);
+      SET_MOTORS(DEFAULT_POWER + correction, DEFAULT_POWER - correction);
+
+    =}
+  }
+  // GO forward 
+  mode INTERSECTION {
+    reaction(reset) -> motor.left_power, motor.right_power{=
+      SET_MOTORS(DEFAULT_POWER, DEFAULT_POWER);
+    =}
+    reaction(line.reflect) -> reset(TURN) {=
+      self->detectedLeft |= left_turn_possible(line.reflect->value);
+      self->detectedRight |= right_turn_possible(line.reflect->value);  
+      if (line.reflect->value[0] < 160 && line.reflect->value[4] < 160) {
+        lf_set_mode(TURN);
+      }
+      
+    =}
+  }
+
+  mode MOVE_FORWARD {
+    reaction(reset) -> clear, motor.left_power, motor.right_power {=
+      SET_MOTORS(DEFAULT_POWER, DEFAULT_POWER);
+    =}
+
+    reaction(line.reflect) -> reset(DRIVING) {= 
+      if (line.reflect->value[0] < 160 && line.reflect->value[4] < 160) {
+        lf_set_mode(DRIVING);
+      }
+      
+    =}
+
+  }
+
+  // in turn mode, we stop and wait for a command, then follow that command
+  mode TURN {
+    reset state cmd_accepted: bool = false
+    reset state rotated: bool = false
+    reaction(reset, bt.cmd) -> clear, motor.left_power, motor.right_power {=
+      self->leftPower = 0;
+      self->rightPower = 0;
+      switch(self->last_cmd) {
+          case 'a':
+              if (self->detectedLeft) {
+                  self->leftPower = -DEFAULT_POWER;
+                  self->rightPower = DEFAULT_POWER;
+                  self->last_cmd = ' ';
+                  self->detectedLeft = self->detectedRight = false;
+                  self->cmd_accepted = true;
+                  // lf_schedule(clear, SEC(0.55)); 
+              } 
+              break;
+          case 'd':
+              if (self->detectedRight) {
+                  self->leftPower = DEFAULT_POWER;
+                  self->rightPower = -DEFAULT_POWER;
+                  self->last_cmd = ' ';
+                  self->detectedLeft = self->detectedRight = false;
+                  self->cmd_accepted = true;
+                  // lf_schedule(clear, SEC(0.55));
+              }
+              break;
+      }
+      SET_MOTORS(self->leftPower, self->rightPower);
+
+      self->detectedLeft = self->detectedRight = false;
+      self->cmd_accepted = true;
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+    =}
+    reaction(clear) -> reset(MOVE_FORWARD) {=
+      lf_set_mode(MOVE_FORWARD);
+    =}
+    reaction(line.reflect) -> reset(MOVE_FORWARD) {=
+      if (self->cmd_accepted == true) {
+        if (self->rotated && line.reflect->value[2] > 600) {
+          lf_set_mode(MOVE_FORWARD);
+        } else if (line.reflect->value[2] < THRESHOLD_BLACK - 20) {
+          self->rotated = true;
+        }
+      }
+    =}
+  }
+}
+
+main reactor {
+  robot = new Robot()
+  display = new Display()
+}

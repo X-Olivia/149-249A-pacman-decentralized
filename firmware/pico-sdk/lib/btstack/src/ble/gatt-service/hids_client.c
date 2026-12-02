@@ -128,29 +128,37 @@ static hids_client_t * hids_get_client_for_cid(uint16_t hids_cid){
 
 // START Descriptor Storage Util
 
+static uint16_t hids_client_descriptors_len(hids_client_t * client){
+    uint16_t descriptors_len = 0;
+    uint8_t service_index;
+    for (service_index = 0; service_index < client->num_instances; service_index++){
+        descriptors_len += client->services[service_index].hid_descriptor_len;
+    }
+    return descriptors_len;
+}
+
 static uint16_t hids_client_descriptor_storage_get_available_space(void){
     // assumes all descriptors are back to back
     uint16_t free_space = hids_client_descriptor_storage_len;
-    uint8_t i;
-    
-    btstack_linked_list_iterator_t it;    
+    btstack_linked_list_iterator_t it;
     btstack_linked_list_iterator_init(&it, &clients);
     while (btstack_linked_list_iterator_has_next(&it)){
         hids_client_t * client = (hids_client_t *)btstack_linked_list_iterator_next(&it);
-        for (i = 0; i < client->num_instances; i++){
-            free_space -= client->services[i].hid_descriptor_len;
-        }
+        free_space -= hids_client_descriptors_len(client);
     }
     return free_space;
 }
 
 static void hids_client_descriptor_storage_init(hids_client_t * client, uint8_t service_index){
+    // reserve remaining space for this connection
+    uint16_t available_space = hids_client_descriptor_storage_get_available_space();
     client->services[service_index].hid_descriptor_len = 0;
-    client->services[service_index].hid_descriptor_max_len = hids_client_descriptor_storage_get_available_space();
-    client->services[service_index].hid_descriptor_offset = hids_client_descriptor_storage_len - client->services[service_index].hid_descriptor_max_len;
+    client->services[service_index].hid_descriptor_max_len = available_space;
+    client->services[service_index].hid_descriptor_offset = hids_client_descriptor_storage_len - available_space;
 }
 
 static bool hids_client_descriptor_storage_store(hids_client_t * client, uint8_t service_index, uint8_t byte){
+    // store single hid descriptor byte
     if (client->services[service_index].hid_descriptor_len >= client->services[service_index].hid_descriptor_max_len) return false;
 
     hids_client_descriptor_storage[client->services[service_index].hid_descriptor_offset + client->services[service_index].hid_descriptor_len] = byte;
@@ -159,30 +167,36 @@ static bool hids_client_descriptor_storage_store(hids_client_t * client, uint8_t
 }
 
 static void hids_client_descriptor_storage_delete(hids_client_t * client){
-    uint8_t service_index = 0;
-    uint16_t next_offset = 0;
+    uint8_t service_index;
 
-    for (service_index = 0; service_index < client->num_instances; service_index++){
-        next_offset += client->services[service_index].hid_descriptor_offset + client->services[service_index].hid_descriptor_len;
-        client->services[service_index].hid_descriptor_len = 0;
-        client->services[service_index].hid_descriptor_offset = 0;
-    }
+    // calculate descriptors len
+    uint16_t descriptors_len = hids_client_descriptors_len(client);
 
-    memmove(&hids_client_descriptor_storage[client->services[0].hid_descriptor_offset], 
-            &hids_client_descriptor_storage[next_offset],
-            hids_client_descriptor_storage_len - next_offset);
-    
-    uint8_t i;
-    btstack_linked_list_iterator_t it;
-    btstack_linked_list_iterator_init(&it, &clients);
-    while (btstack_linked_list_iterator_has_next(&it)){
-        hids_client_t * conn = (hids_client_t *)btstack_linked_list_iterator_next(&it);
-        for (i = 0; i < client->num_instances; i++){
-            if (conn->services[i].hid_descriptor_offset >= next_offset){
-                conn->services[i].hid_descriptor_offset = next_offset;
-                next_offset += conn->services[service_index].hid_descriptor_len;
+    if (descriptors_len > 0){
+        // move higher descriptors down
+        uint16_t next_offset = client->services[0].hid_descriptor_offset + descriptors_len;
+        memmove(&hids_client_descriptor_storage[client->services[0].hid_descriptor_offset],
+                &hids_client_descriptor_storage[next_offset],
+                hids_client_descriptor_storage_len - next_offset);
+
+        // fix descriptor offset of higher descriptors
+        btstack_linked_list_iterator_t it;
+        btstack_linked_list_iterator_init(&it, &clients);
+        while (btstack_linked_list_iterator_has_next(&it)){
+            hids_client_t * conn = (hids_client_t *)btstack_linked_list_iterator_next(&it);
+            if (conn == client) continue;
+            for (service_index = 0; service_index < client->num_instances; service_index++){
+                if (conn->services[service_index].hid_descriptor_offset >= next_offset){
+                    conn->services[service_index].hid_descriptor_offset -= descriptors_len;
+                }
             }
         }
+    }
+
+    // clear descriptors
+    for (service_index = 0; service_index < client->num_instances; service_index++){
+        client->services[service_index].hid_descriptor_len = 0;
+        client->services[service_index].hid_descriptor_offset = 0;
     }
 }
 
@@ -523,20 +537,26 @@ static void hids_emit_notifications_configuration(hids_client_t * client){
     (*client->client_handler)(HCI_EVENT_PACKET, 0, event, sizeof(event));
 }
 
-static void hids_client_setup_report_event(hids_client_t * client, uint8_t report_index, uint8_t *buffer, uint16_t report_len){
+static uint16_t hids_client_setup_report_event(uint8_t subevent, hids_client_t *client, uint8_t report_index, uint8_t *buffer,
+                               uint16_t report_len) {
     uint16_t pos = 0;
     buffer[pos++] = HCI_EVENT_GATTSERVICE_META;
     pos++;  // skip len
-    buffer[pos++] = GATTSERVICE_SUBEVENT_HID_REPORT;
+    buffer[pos++] = subevent;
     little_endian_store_16(buffer, pos, client->cid);
     pos += 2;
     buffer[pos++] = client->reports[report_index].service_index;
     buffer[pos++] = client->reports[report_index].report_id;
-    little_endian_store_16(buffer, pos, report_len + 1);
+    little_endian_store_16(buffer, pos, report_len);
     pos += 2;
-    buffer[pos++] = client->reports[report_index].report_id;
-    buffer[1] = pos + (report_len + 1) - 2;
+    buffer[1] = pos + report_len - 2;
+    return pos;
+}
 
+static void hids_client_setup_report_event_with_report_id(hids_client_t * client, uint8_t report_index, uint8_t *buffer, uint16_t report_len){
+    uint16_t pos = hids_client_setup_report_event(GATTSERVICE_SUBEVENT_HID_REPORT, client, report_index, buffer,
+                                                  report_len + 1);
+    buffer[pos] = client->reports[report_index].report_id;
 }
 
 static void hids_client_emit_hid_information_event(hids_client_t * client, const uint8_t *value, uint16_t value_len){
@@ -589,7 +609,8 @@ static void handle_notification_event(uint8_t packet_type, uint16_t channel, uin
     }
 
     uint8_t * in_place_event = &packet[-2];
-    hids_client_setup_report_event(client, report_index, in_place_event, gatt_event_notification_get_value_length(packet));
+    hids_client_setup_report_event_with_report_id(client, report_index, in_place_event,
+                                                  gatt_event_notification_get_value_length(packet));
     (*client->client_handler)(HCI_EVENT_GATTSERVICE_META, client->cid, in_place_event, size + 2);
 }
 
@@ -613,7 +634,8 @@ static void handle_report_event(uint8_t packet_type, uint16_t channel, uint8_t *
     }
     
     uint8_t * in_place_event = &packet[-2];
-    hids_client_setup_report_event(client, report_index, in_place_event, gatt_event_characteristic_value_query_result_get_value_length(packet));
+    hids_client_setup_report_event_with_report_id(client, report_index, in_place_event,
+                                                  gatt_event_characteristic_value_query_result_get_value_length(packet));
     (*client->client_handler)(HCI_EVENT_GATTSERVICE_META, client->cid, in_place_event, size + 2);
 }
 
@@ -810,7 +832,7 @@ static void hids_run_for_client(hids_client_t * client){
 
             // see GATT_EVENT_QUERY_COMPLETE for end of write
             att_status = gatt_client_write_value_of_characteristic(
-                &handle_report_event, client->con_handle, 
+                &handle_gatt_client_event, client->con_handle,
                 client->reports[client->report_index].value_handle, 
                 client->report_len, (uint8_t *)client->report);
             UNUSED(att_status);
@@ -1334,12 +1356,22 @@ static void handle_gatt_client_event(uint8_t packet_type, uint16_t channel, uint
                     client->state = HIDS_CLIENT_W2_SEND_GET_REPORT;
                     break;
 #endif
-                
+
                 case HIDS_CLIENT_W4_VALUE_OF_CHARACTERISTIC_RESULT:
-                case HIDS_CLIENT_W4_WRITE_REPORT_DONE:
                     client->state = HIDS_CLIENT_STATE_CONNECTED;
                     break;
 
+                case HIDS_CLIENT_W4_WRITE_REPORT_DONE:
+                    {
+                        client->state = HIDS_CLIENT_STATE_CONNECTED;
+
+                        // emit empty report to signal done
+                        uint8_t event[9];
+                        hids_client_setup_report_event(GATTSERVICE_SUBEVENT_HID_REPORT_WRITTEN, client,
+                                                       client->report_index, event, 0);
+                        (*client->client_handler)(HCI_EVENT_PACKET, 0, event, sizeof(event));
+                    }
+                    break;
 
                 default:
                     break;
