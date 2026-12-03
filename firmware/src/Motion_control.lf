@@ -27,12 +27,9 @@ preamble{=
 
 // This reactor only takes in a turn input. It will turn that amount of lines. it is up to the user to decide how many lines are appropriate, and when those turns are appropriate
 // It provides availablePaths for users to make the appropriate action
-// U turn bug: If u turn close to an intersection, will cause the robot to latch onto intersection instead of back path
-// Possible solutions: Adding gyro to confirm that uturn is complete, waiting some time before user can uturn
 reactor Motion_control_line (p_line: time = 20ms) {
   /*
     Todo: 
-    Rotate based on available paths array
     Rotate relative to player
 
   */
@@ -102,6 +99,7 @@ reactor Motion_control_line (p_line: time = 20ms) {
 
   input turn: int
   input stop: bool
+  output paths: bool[4]
   motor = new Motors()
   line = new Line()
   disp = new Display()
@@ -116,6 +114,7 @@ reactor Motion_control_line (p_line: time = 20ms) {
   state smoothenedLines: uint16_t[5] = {0, 0, 0, 0, 0}
   state pathsArray: line_arr_list_t
   state turnNum: int = 0
+  state prevState: int = 0
 
   state err_prev: float = 0.0
   state last_cmd: int = 0
@@ -173,7 +172,7 @@ reactor Motion_control_line (p_line: time = 20ms) {
     lf_set(right_motor, rightSign * self->rightPower);
   =}
 
-  method updatePaths(line_reflect: uint16_t*) {=
+  method updatePaths(line_reflect: uint16_t*, path: _motion_control_line_paths_t*) {=
     for (int x = 0; x < NUM_IR_SENSORS; x++) {
       line_arr_add_val(x, line_reflect[x]);
       self->smoothenedLines[x] = line_arr_get_mean(x);
@@ -183,6 +182,10 @@ reactor Motion_control_line (p_line: time = 20ms) {
       self->availablePaths[1] = left_turn_possible(self->smoothenedLines);
       self->availablePaths[2] = true;
       self->availablePaths[3] = right_turn_possible(self->smoothenedLines);
+    for (int x = 0; x < 4; x++) {
+      path->value[x] = self->availablePaths[x];
+    }
+    lf_set_present(path);
   =}
   
   reaction(turn) {=
@@ -226,22 +229,23 @@ reactor Motion_control_line (p_line: time = 20ms) {
         lf_set_mode(DRIVE);
       }
     =}
-    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(INTERSECTION) {=
-      updatePaths(line.reflect->value);
+    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(INTERSECTION), paths {=
+      updatePaths(line.reflect->value, paths);
     =}
   }
 
   mode DRIVE {
     reaction(reset) -> motor.left_power, motor.right_power {=
       SET_MOTORS(DEFAULT_POWER, DEFAULT_POWER);
+      self->prevState = 0;
     =}
     reaction(stop) -> reset(STOP){=
       if (stop->value) {
         lf_set_mode(STOP);
       }
     =}
-    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(INTERSECTION){=
-      updatePaths(line.reflect->value);
+    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(INTERSECTION), paths {=
+      updatePaths(line.reflect->value, paths);
       if (self->last_cmd != 0 || !front_possible(self->smoothenedLines)) {
         lf_set_mode(INTERSECTION);
         return;
@@ -260,27 +264,14 @@ reactor Motion_control_line (p_line: time = 20ms) {
         lf_set_mode(STOP);
       }
     =}
-    reaction(line.reflect) -> reset(TURN){=
-      static char buf[17];
-      updatePaths(line.reflect->value);
+    reaction(line.reflect) -> reset(TURN), reset(DRIVE), paths{=
+      updatePaths(line.reflect->value, paths);
       if (line.reflect->value[0] < 160 && line.reflect->value[4] < 160) {
-        lf_set_mode(TURN);
-      }
-    =}
-  }
-
-  mode INTERSECTION2 {
-    reaction(reset) -> motor.left_power, motor.right_power{=
-      SET_MOTORS(DEFAULT_POWER, DEFAULT_POWER);
-    =}
-    reaction(stop) -> reset(STOP){=
-      if (stop->value) {
-        lf_set_mode(STOP);
-      }
-    =}
-    reaction(line.reflect) -> reset(DRIVE) {=
-      if (line.reflect->value[0] < 160 && line.reflect->value[4] < 160) {
-        lf_set_mode(DRIVE);
+        if (self->prevState == 0) {
+          lf_set_mode(TURN);
+        } else {
+          lf_set_mode(DRIVE);
+        }
       }
     =}
   }
@@ -292,11 +283,11 @@ reactor Motion_control_line (p_line: time = 20ms) {
     reset state num_turn: int = 0
     reset state cmd_accepted: bool = false;
        
-    reaction(reset, turn) -> clear, motor.left_power, motor.right_power, reset(INTERSECTION2){=
-      if (!self->cmd_accepted){
+    reaction(reset, turn) -> clear, motor.left_power, motor.right_power, reset(INTERSECTION){=      if (!self->cmd_accepted){
+      self->prevState = 1;
         if (self->last_cmd == 0) {
           if (self->availablePaths[0] == 1) {
-            lf_set_mode(INTERSECTION2);
+            lf_set_mode(INTERSECTION);
           } else {
             SET_MOTORS(0,0);    
           }
@@ -310,7 +301,7 @@ reactor Motion_control_line (p_line: time = 20ms) {
         }
       }
     =}
-    reaction(line.reflect) -> reset(INTERSECTION2) {=
+    reaction(line.reflect) -> reset(INTERSECTION) {=
       if (self->cmd_accepted){
         if (self->turn_count_white > self->turn_count_black && line.reflect->value[2] > 600) {
           self->turn_count_black++;
@@ -318,7 +309,7 @@ reactor Motion_control_line (p_line: time = 20ms) {
           self->turn_count_white++;
         }
         if (self->num_turn == self->turn_count_black) {
-          lf_set_mode(INTERSECTION2);
+          lf_set_mode(INTERSECTION);
           self->last_cmd = 0;
           line_arr_reset_all();
         }
@@ -327,28 +318,57 @@ reactor Motion_control_line (p_line: time = 20ms) {
   }
 }
 
+
+// U turn bug: If u turn close to an intersection, will cause the robot to latch onto intersection instead of back path
+// Possible solutions: Adding gyro to confirm that uturn is complete, waiting some time before user can uturn
+reactor Relative_motion_line (p_line: time= 20ms) {
+  input cmd: char
+  state last_cmd: char = ' '
+  logical action delay_turn: int
+  motion_control = new Motion_control_line(p_line = p_line);
+  reaction (cmd) {=
+    self->last_cmd = cmd->value;
+  =}
+
+  reaction (delay_turn) -> motion_control.turn {=
+    lf_set(motion_control.turn, delay_turn->value);
+  =}
+
+  // need to schedule bc of cyclic reaction
+  reaction (motion_control.paths, cmd) -> delay_turn {=
+    switch(self->last_cmd) {
+      case 'a':
+        if (motion_control.paths->value[1]){
+          lf_schedule_int(delay_turn, 0, 1);
+          self->last_cmd = ' ';
+        }
+        break;
+      case 's':
+        if (motion_control.paths->value[2]){
+          lf_schedule_int(delay_turn, 0, motion_control.paths->value[1] + motion_control.paths->value[2]);
+          self->last_cmd = ' ';
+        }
+        break;
+      case 'd':
+        if (motion_control.paths->value[3]){
+          lf_schedule_int(delay_turn, 0, -1);
+          self->last_cmd = ' ';
+        }
+        break;
+      default:
+        break;
+    }    
+  =}
+
+
+}
+
 main reactor {
   bt = new Bluetooth()
   uart = new UART()
 
-  // draft control. Of course, we should edit this so that uturn works properly and users cannot click left & suddenly move 180
-  // Possibly have a wrapper around motion_control_line to convert turns to relative wasd
   // pacman can then have a separate wrapper around that to convert relative wasd to fixed wasd
   uart.bt_out->bt.uart_data
-  motion_control = new Motion_control_line()
-  reaction(bt.cmd) -> motion_control.turn{=
-    switch(bt.cmd->value) {
-      case 'a':
-        lf_set(motion_control.turn, 1);
-        break;
-      case 's':
-        lf_set(motion_control.turn, 2);
-        break;
-      case 'd':
-        lf_set(motion_control.turn, -1);
-        break;
-      default:
-        lf_set(motion_control.turn, 0);
-    }    
-  =}
+  motion_control = new Relative_motion_line()
+  bt.cmd -> motion_control.cmd
 }
