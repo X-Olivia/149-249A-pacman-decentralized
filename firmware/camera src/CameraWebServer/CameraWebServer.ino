@@ -4,8 +4,8 @@
 #include "BlobDetector.h"
 
 
-#define RX_PIN 3
-#define TX_PIN 1
+#define RX_PIN 14
+#define TX_PIN 21
 
 // ===========================
 // Select camera model in board_config.h
@@ -15,8 +15,8 @@
 // ===========================
 // Enter your WiFi credentials
 // ===========================
-const char *ssid = "ATTgcCWMjB";
-const char *password = "t8u5p9ike7ga";
+const char *ap_ssid = "pacman_cam";
+const char *ap_password = "pacman_is_the_best";
 
 void startCameraServer();
 void setupLedFlash();
@@ -120,27 +120,24 @@ void setup_camera(camera_config_t* config){
 
 void setup_wifi(){
   Serial.println("CAM:info=WiFi connecting");
-  WiFi.begin(ssid, password);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ap_ssid, ap_password);
   WiFi.setSleep(false);
-
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-  }
-  Serial.println("CAM:info=WiFi connected");
+  Serial.println("CAM:info=WiFi AP started");
 }
 
 void setup() {
-  Serial.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
-  // Serial.begin(115200);
+  Serial.begin(115200);
+  Serial1.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
 
   camera_config_t config; // must live in setup, otherwise overflow
   setup_camera(&config);
   setup_wifi();
   startCameraServer();
 
-  Serial.print("CAM:ip=");
-  Serial.print(WiFi.localIP());
-  Serial.println();
+  Serial1.print("CAM:ip=");
+  Serial1.print(WiFi.softAPIP());
+  Serial1.println();
 }
 
 void loop() {

@@ -255,7 +255,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
         float y = -1;
         Blob& heaviest = currentBlobs[heaviest_idx];
         heaviest.getCenter(x, y);
-        Serial.printf("CAM:blob=%.2f,%.2f,%d\n", x, y, heaviest.weight);
+        Serial1.printf("CAM:blob=%.2f,%.2f,%d\n", x, y, heaviest.weight);
       }
       bool jpeg_converted = frame2jpg(fb, 80, &_jpg_buf, &_jpg_buf_len);
       esp_camera_fb_return(fb);
