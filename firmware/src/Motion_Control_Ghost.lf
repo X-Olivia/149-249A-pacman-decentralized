@@ -9,7 +9,7 @@ target C {
 import Display from "lib/Display.lf"
 import Motors from "lib/Motors.lf"
 import Line from "lib/Line.lf"
-import Bluetooth from "lib/Bluetooth.lf"
+import Camera from "lib/Camera.lf"
 import UART from "lib/UART.lf"
 
 preamble{=
@@ -318,57 +318,86 @@ reactor Motion_control_line (p_line: time = 20ms) {
   }
 }
 
+reactor CameraPolicy (p_line: time= 20ms) {
+  preamble {=
+    #define X_INVALID (-1.0f)
 
-// U turn bug: If u turn close to an intersection, will cause the robot to latch onto intersection instead of back path
-// Possible solutions: Adding gyro to confirm that uturn is complete, waiting some time before user can uturn
-reactor Relative_motion_line (p_line: time= 20ms) {
-  input cmd: char
-  state last_cmd: char = ' '
-  logical action delay_turn: int
-  motion_control = new Motion_control_line(p_line = p_line);
-  reaction (cmd) {=
-    self->last_cmd = cmd->value;
+    #define DELAY_NONE 0
+
+    #define GO_STRAIGHT 0
+    #define TURN_LEFT_ONELINE 1
+    #define TURN_LEFT_TWOLINE 2
+    #define TURN_RIGHT_ONELINE (-1)
+
+    #define FOV_MIDPOINT (90.0f)
+
+    #define IDX_PATH_STRAIGHT 0
+    #define IDX_PATH_LEFT 1
+    #define IDX_PATH_RIGHT 3
   =}
+
+  motion_control = new Motion_control_line(p_line = p_line);
+
+  input x: float
+  state last_x: float
+  logical action delay_turn: int
+
+
+  reaction(startup) {=
+    self->last_x = X_INVALID;
+  =}
+
+  reaction(x) {= self->last_x = x->value; =}
 
   reaction (delay_turn) -> motion_control.turn {=
     lf_set(motion_control.turn, delay_turn->value);
+    self->last_x = X_INVALID;
   =}
 
   // need to schedule bc of cyclic reaction
-  reaction (motion_control.paths, cmd) -> delay_turn {=
-    switch(self->last_cmd) {
-      case 'a':
-        if (motion_control.paths->value[1]){
-          lf_schedule_int(delay_turn, 0, 1);
-          self->last_cmd = ' ';
+  reaction (motion_control.paths, x) -> delay_turn {=
+    bool left_possible = motion_control.paths->value[IDX_PATH_LEFT];
+    bool right_possible = motion_control.paths->value[IDX_PATH_RIGHT];
+    bool straight_possible = motion_control.paths->value[IDX_PATH_STRAIGHT];
+    
+    // if not detected, turn in a random direction
+    if (self->last_x == X_INVALID) {
+      bool choice = rand() % 2; // coinflip
+      if (choice && left_possible) {
+        lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
+      } else if (right_possible) {
+        lf_schedule_int(delay_turn, DELAY_NONE, TURN_RIGHT_ONELINE);
+      } else if (left_possible) {
+        lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
+      }
+    } else {
+      if (self->last_x <= FOV_MIDPOINT) {
+        if (left_possible) {
+          lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
+        } else if (straight_possible) {
+          lf_schedule_int(delay_turn, DELAY_NONE, GO_STRAIGHT);
+        } else if (right_possible) {
+          lf_schedule_int(delay_turn, DELAY_NONE, TURN_RIGHT_ONELINE);
         }
-        break;
-      case 's':
-        if (motion_control.paths->value[2]){
-          lf_schedule_int(delay_turn, 0, motion_control.paths->value[1] + motion_control.paths->value[2]);
-          self->last_cmd = ' ';
+      } else {
+        if (right_possible) {
+          lf_schedule_int(delay_turn, DELAY_NONE, TURN_RIGHT_ONELINE);
+        } else if (straight_possible) {
+          lf_schedule_int(delay_turn, DELAY_NONE, GO_STRAIGHT);
+        } else if (left_possible) {
+          lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
         }
-        break;
-      case 'd':
-        if (motion_control.paths->value[3]){
-          lf_schedule_int(delay_turn, 0, -1);
-          self->last_cmd = ' ';
-        }
-        break;
-      default:
-        break;
-    }    
+      }
+    }
   =}
-
-
 }
 
 main reactor {
-  bt = new Bluetooth()
+  camera = new Camera()
   uart = new UART()
 
-  // pacman can then have a separate wrapper around that to convert relative wasd to fixed wasd
-  uart.bt_out->bt.uart_data
-  motion_control = new Relative_motion_line()
-  bt.cmd -> motion_control.cmd
+  uart.cam_out->camera.uart_data
+  cam_policy = new CameraPolicy()
+
+  camera.x -> cam_policy.x
 }
