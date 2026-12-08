@@ -1,0 +1,536 @@
+target C {
+  platform: {
+    name: "rp2040",
+    board: "pololu_3pi_2040_robot"
+  },
+  single-threaded: true
+}
+
+import Display from "lib/Display.lf"
+import Motors from "lib/Motors.lf"
+import Line from "lib/Line.lf"
+import GyroAngle from "lib/IMU.lf"
+
+/**
+ * Line follower that, at every intersection, spins 360 degrees in place,
+ * records the heading of every branch (center IR sensor crossing black) and
+ * the heading of the blob (camera x offset + gyro heading), then:
+ *   - blob on a branch            -> take that branch
+ *   - blob between branches       -> take the nearest branch clockwise of the
+ *                                    blob (on the blob's right, seen from the robot)
+ *   - blob not seen during spin   -> random branch, avoiding the one we came from
+ *
+ * Heading convention: "cw" = degrees turned clockwise since the scan started.
+ * cw = 0 is the direction the robot was facing when it reached the intersection.
+ */
+reactor Robot {
+  preamble {=
+    #include <stdbool.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <math.h>
+    #include "hardware/uart.h"
+    #include "hardware/gpio.h"
+    #include <stdio.h>
+    #include "pico/stdio_uart.h"
+
+    // Mirror of the screen on the USB cable: every display update is also printed
+    // as "[  12.34 s] L0: DRIVING". View with: screen /dev/cu.usbmodemXXXX 115200
+    static void screen_log(int line, const char *text) {
+      double t = to_ms_since_boot(get_absolute_time()) / 1000.0;  // pico SDK clock, seconds since boot
+      printf("[%8.2f s] L%d: %s\n", t, line, text);
+    }
+
+    // ---------------- line following (unchanged) ----------------
+    #define MIN_POWER 0.01f
+    #define MAX_POWER 0.20f
+    #define NUM_IR_SENSORS 5
+
+    #define THRESHOLD_BLACK 200
+
+    #define K_P (0.02f / 2.0f)
+    #define K_D (K_P * 12)
+
+    // ---------------- camera link ----------------
+    // ESP32 TX (GPIO21) -> Pololu GP29 (UART0 RX)
+    #define CAM_UART        uart0
+    #define CAM_UART_TX_PIN 28
+    #define CAM_UART_RX_PIN 29
+    #define CAM_BAUD        9600
+
+    #define CAM_WIDTH       240.0f   // FRAMESIZE_240X240
+    #define CAM_FOV_DEG     60.0f    // horizontal field of view of the lens
+    #define CAM_X_SIGN      1.0f     // -1.0f if the image is mirrored (blob ends up on the wrong side)
+    #define CAM_LAG_DEG     8.0f     // robot keeps turning while a frame is processed; tune this
+    #define BLOB_MIN_WEIGHT 30       // ignore specks smaller than this
+
+    // ---------------- intersection scan ----------------
+    #define GYRO_SIGN          1.0f   // gyro z is + for counter-clockwise; set -1.0f if scan never ends
+    #define SCAN_POWER         0.07f  // spin speed during the 360 scan (slower = more accurate blob angle)
+    #define ALIGN_POWER        0.08f  // spin speed when turning to the chosen branch
+    #define ACQUIRE_POWER      0.05f  // slow final creep onto the line
+    #define SCAN_TOTAL_DEG     400.0f // a bit over 360 so the line we started on is captured too
+    #define BRANCH_MERGE_DEG   30.0f  // two detections closer than this are the same branch
+    #define ON_LINE_TOL_DEG    20.0f  // blob within this of a branch counts as "on" that branch
+    #define ACQUIRE_WINDOW_DEG 25.0f  // switch from fast turn to slow creep this close to the target
+    #define BACK_TOL_DEG       30.0f  // branch within this of 180 deg is the one we came from
+    #define SCAN_TIMEOUT       SEC(12)
+    #define ALIGN_TIMEOUT      SEC(8)
+    #define MAX_BRANCHES       8
+
+    float _clamp(float v) {
+      return fminf(MAX_POWER, fmaxf(MIN_POWER, v));
+    }
+
+    float _weighted_sum(uint16_t *inputs, float *weights, int n) {
+      float sum = 0.0f;
+      for (int i = 0; i < n; i++) {
+        sum += ((float)inputs[i] * weights[i]);
+      }
+      return sum;
+    }
+
+    float _compute_err(uint16_t *ir_vals) {
+      float weights_biased[] = { -2.0f, -1.0f, 0.0f, 1.0f, 2.0f };
+      float weights_equal[] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+      float err = _weighted_sum(ir_vals, weights_biased, NUM_IR_SENSORS) / \
+        (_weighted_sum(ir_vals, weights_equal, NUM_IR_SENSORS) + 1);
+      return err;
+    }
+
+    float compute_pd(uint16_t *ir_vals, float err_prev) {
+      float err_curr = _compute_err(ir_vals);
+      float P = K_P * err_curr;
+      float D = K_D * (err_curr - err_prev);
+      return P + D; // this is the correction value
+    }
+
+    #define INTERSECTION_FRAMES 3   // consecutive 20 ms readings needed (60 ms)
+
+    // A real branch: an outer sensor sees black while the center sensor is still
+    // on the line. Drifting off course moves the line to the edge, so the center
+    // goes white and this stays false.
+    bool is_turn(uint16_t *ir_vals) {
+      bool outer = (ir_vals[0] > THRESHOLD_BLACK) || (ir_vals[4] > THRESHOLD_BLACK);
+      return outer && (ir_vals[2] > THRESHOLD_BLACK);
+    }
+
+    bool center_black(uint16_t *ir_vals) {
+      return ir_vals[2] > THRESHOLD_BLACK;
+    }
+
+    // ---------------- angle helpers ----------------
+    float wrap360(float a) {
+      a = fmodf(a, 360.0f);
+      if (a < 0.0f) a += 360.0f;
+      return a;
+    }
+
+    float wrap180(float a) {
+      a = wrap360(a);
+      if (a > 180.0f) a -= 360.0f;
+      return a;
+    }
+
+    // ---------------- branch list (filled during the scan) ----------------
+    static float branch_cw[MAX_BRANCHES];
+    static int n_branches = 0;
+
+    void add_branch(float cw) {
+      cw = wrap360(cw);
+      for (int i = 0; i < n_branches; i++) {
+        if (fabsf(wrap180(cw - branch_cw[i])) < BRANCH_MERGE_DEG) return;  // already have it
+      }
+      if (n_branches < MAX_BRANCHES) branch_cw[n_branches++] = cw;
+    }
+
+    // Returns the index of the branch to take, or -1 if no branches were found.
+    int choose_branch(bool blob_found, float blob_cw) {
+      if (n_branches == 0) return -1;
+
+      if (blob_found) {
+        // 1. Blob sitting on a branch -> that branch
+        int on_line = -1;
+        float best_abs = ON_LINE_TOL_DEG;
+        for (int i = 0; i < n_branches; i++) {
+          float a = fabsf(wrap180(branch_cw[i] - blob_cw));
+          if (a <= best_abs) { best_abs = a; on_line = i; }
+        }
+        if (on_line >= 0) return on_line;
+
+        // 2. Otherwise the first branch clockwise of the blob (blob's right side)
+        int right = 0;
+        float best_d = 361.0f;
+        for (int i = 0; i < n_branches; i++) {
+          float d = wrap360(branch_cw[i] - blob_cw);
+          if (d < best_d) { best_d = d; right = i; }
+        }
+        return right;
+      }
+
+      // 3. No blob: random branch, skipping the one we drove in on if possible
+      int options[MAX_BRANCHES];
+      int n = 0;
+      for (int i = 0; i < n_branches; i++) {
+        if (fabsf(wrap180(branch_cw[i] - 180.0f)) > BACK_TOL_DEG) options[n++] = i;
+      }
+      if (n == 0) return rand() % n_branches;
+      return options[rand() % n];
+    }
+
+    // ---------------- camera UART parser ----------------
+    // Non-blocking. Returns true if a complete "CAM:blob=x,y,w" line was parsed.
+    static char cam_line[48];
+    static int cam_idx = 0;
+
+    bool cam_poll(float *x, int *w) {
+      bool got = false;
+      while (uart_is_readable(CAM_UART)) {
+        char c = uart_getc(CAM_UART);
+        if (c == '\n' || c == '\r') {
+          cam_line[cam_idx] = '\0';
+          if (cam_idx > 9 && strncmp(cam_line, "CAM:blob=", 9) == 0) {
+            char *end;
+            float bx = strtof(cam_line + 9, &end);
+            if (*end == ',') {
+              strtof(end + 1, &end);              // y is not used
+              if (*end == ',') {
+                *x = bx;
+                *w = (int)strtol(end + 1, NULL, 10);
+                got = true;
+              }
+            }
+          }
+          cam_idx = 0;
+        } else if (cam_idx < (int)sizeof(cam_line) - 1) {
+          cam_line[cam_idx++] = c;
+        } else {
+          cam_idx = 0;
+        }
+      }
+      return got;
+    }
+  =}
+
+  motor = new Motors()
+  line = new Line()
+  disp = new Display()
+  gyro = new GyroAngle()
+
+  timer t(0, 20 ms)
+  state count: int = 0
+  logical action clear
+
+  state leftPower: float = 0.1
+  state rightPower: float = 0.1
+  state err_prev: float = 0.0
+
+  // heading
+  state heading: float = 0.0        // raw integrated gyro z, degrees
+  state scanStartHeading: float = 0.0
+  state modeStart: instant_t = 0
+
+  // camera
+  state blobX: float = -1.0
+  state blobWeight: int = 0
+  state blobFresh: bool = false     // true only on the tick a new reading arrived
+  state camLastLine: instant_t = 0  // logical time of the last CAM:blob line (0 = never)
+  state turnFrames: int = 0         // consecutive readings that looked like an intersection
+
+  // scan bookkeeping
+  state inBlack: bool = true
+  state sawRising: bool = false
+  state segStart: float = 0.0
+  state blobFound: bool = false
+  state blobCw: float = 0.0
+  state blobBestOff: float = 1000.0 // |x - center| of the best blob reading so far
+
+  // alignment
+  state targetCw: float = 0.0
+  state turnCw: bool = true         // direction of the current alignment turn
+
+  reaction(startup) {=
+    // stdio also goes to UART0 (GP28) by default; turn that off so printf only
+    // uses USB and never waits on the 9600-baud camera link.
+    stdio_set_driver_enabled(&stdio_uart, false);
+    uart_init(CAM_UART, CAM_BAUD);
+    gpio_set_function(CAM_UART_TX_PIN, GPIO_FUNC_UART);
+    gpio_set_function(CAM_UART_RX_PIN, GPIO_FUNC_UART);
+    uart_set_format(CAM_UART, 8, 1, UART_PARITY_NONE);
+    uart_set_hw_flow(CAM_UART, false, false);
+    uart_set_fifo_enabled(CAM_UART, true);
+  =}
+
+  // Every 20 ms: read camera bytes, sample line sensors and gyro
+  reaction(t) -> line.trigger, gyro.trigger {=
+    float x;
+    int w;
+    self->blobFresh = cam_poll(&x, &w);
+    if (self->blobFresh) {
+      self->blobX = x;
+      self->blobWeight = w;
+      self->camLastLine = lf_time_logical();
+    }
+    lf_set(line.trigger, true);
+    lf_set(gyro.trigger, true);
+  =}
+
+  // Declared before the modes so the heading is up to date when they run
+  reaction(gyro.z) {=
+    self->heading = gyro.z->value;
+  =}
+
+  initial mode CALIBRATE {
+    timer seconds(0, 1 s)
+    timer end_calibration(5 s)
+    reaction(startup) -> motor.left_power, motor.right_power, disp.line0, disp.line1, disp.line2 {=
+      lf_set(motor.left_power, 0);
+      lf_set(motor.right_power, 0);
+      { lf_set(disp.line0, "CALIBRATING"); screen_log(0, "CALIBRATING"); }
+      { lf_set(disp.line1, "Roll robot over"); screen_log(1, "Roll robot over"); }
+      { lf_set(disp.line2, "light and dark."); screen_log(2, "light and dark."); }
+    =}
+
+    reaction(seconds) -> disp.line3 {=
+      static char buf[17];
+      snprintf(buf, 17, "time:%8d s", self->count++);
+      { lf_set(disp.line3, buf); screen_log(3, buf); }
+    =}
+
+    reaction(end_calibration) -> reset(DRIVING), line.calibrate {=
+      lf_set(line.calibrate, false);
+      lf_set_mode(DRIVING);
+    =}
+  }
+
+  // ---------------- normal line following (your code) ----------------
+  mode DRIVING {
+    timer show(0, 500 ms)
+
+    reaction(line.reflect) -> reset(MOVE_FORWARD), motor.left_power, motor.right_power {=
+      if (is_turn(line.reflect->value)) {
+        if (++self->turnFrames >= INTERSECTION_FRAMES) {
+          self->turnFrames = 0;
+          lf_set_mode(MOVE_FORWARD);
+          return;
+        }
+      } else {
+        self->turnFrames = 0;
+      }
+
+      float correction = compute_pd(line.reflect->value, self->err_prev);
+      self->err_prev = _compute_err(line.reflect->value);
+
+      self->leftPower = _clamp(self->leftPower + correction);
+      self->rightPower = _clamp(self->rightPower - correction);
+
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+    =}
+
+    reaction(reset) -> motor.left_power, motor.right_power, disp.line0 {=
+      self->leftPower = self->rightPower = 0.1f;
+      self->err_prev = 0.0f;
+      self->turnFrames = 0;
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+      { lf_set(disp.line0, "DRIVING"); screen_log(0, "DRIVING"); }
+    =}
+
+    reaction(show) -> disp.line3 {=
+      static char buf[17];
+      bool linkUp = self->camLastLine != 0 &&
+                    (lf_time_logical() - self->camLastLine) < SEC(1);
+      if (!linkUp)                                snprintf(buf, 17, "cam: NO DATA");
+      else if (self->blobWeight >= BLOB_MIN_WEIGHT) snprintf(buf, 17, "cam x:%4d w:%4d", (int)self->blobX, self->blobWeight);
+      else if (self->blobWeight > 0)              snprintf(buf, 17, "cam: small w:%3d", self->blobWeight);
+      else                                        snprintf(buf, 17, "cam: no blob");
+      // Redrawing the screen takes time away from the control loop: only do it on change.
+      static char shown[17] = "";
+      if (strcmp(buf, shown) != 0) {
+        strcpy(shown, buf);
+        { lf_set(disp.line3, buf); screen_log(3, buf); }
+      }
+    =}
+  }
+
+  // ---------------- drive 0.2 s so the wheels sit over the intersection ----------------
+  mode MOVE_FORWARD {
+    reaction(line.reflect) -> motor.left_power, motor.right_power {=
+      float correction = compute_pd(line.reflect->value, self->err_prev);
+      self->err_prev = _compute_err(line.reflect->value);
+
+      self->leftPower = _clamp(self->leftPower + correction);
+      self->rightPower = _clamp(self->rightPower - correction);
+
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+    =}
+
+    reaction(clear) -> reset(SCAN) {=
+      lf_set_mode(SCAN);
+    =}
+
+    reaction(reset) -> clear, motor.left_power, motor.right_power, disp.line0 {=
+      self->leftPower = self->rightPower = 0.1f;
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+      { lf_set(disp.line0, "INTERSECTION"); screen_log(0, "INTERSECTION"); }
+      lf_schedule(clear, SEC(0.2));
+    =}
+  }
+
+  // ---------------- spin 360+ deg, record branches and blob ----------------
+  mode SCAN {
+    reaction(reset) -> motor.left_power, motor.right_power, disp.line0, disp.line1, disp.line2 {=
+      self->scanStartHeading = self->heading;
+      self->modeStart = lf_time_logical();
+      n_branches = 0;
+      self->inBlack = true;      // ignore a line we might already be sitting on; caught again near 360
+      self->sawRising = false;
+      self->blobFound = false;
+      self->blobBestOff = 1000.0f;
+
+      // spin clockwise in place
+      lf_set(motor.left_power, SCAN_POWER);
+      lf_set(motor.right_power, -SCAN_POWER);
+      { lf_set(disp.line0, "SCANNING"); screen_log(0, "SCANNING"); }
+      { lf_set(disp.line1, ""); screen_log(1, ""); }
+      { lf_set(disp.line2, ""); screen_log(2, ""); }
+    =}
+
+    reaction(line.reflect) -> reset(ALIGN), reset(LEAVE), motor.left_power, motor.right_power, disp.line0, disp.line1, disp.line2 {=
+      float cw = GYRO_SIGN * (self->scanStartHeading - self->heading);
+
+      // --- branch detection: midpoint of each black segment under the center sensor
+      bool black = center_black(line.reflect->value);
+      if (black && !self->inBlack) {
+        self->segStart = cw;
+        self->sawRising = true;
+      } else if (!black && self->inBlack && self->sawRising) {
+        add_branch(0.5f * (self->segStart + cw));
+        self->sawRising = false;
+      }
+      self->inBlack = black;
+
+      // --- blob: keep the reading taken closest to image center (most accurate angle)
+      if (self->blobFresh && self->blobWeight >= BLOB_MIN_WEIGHT && self->blobX >= 0.0f) {
+        float off_px = self->blobX - CAM_WIDTH / 2.0f;
+        if (fabsf(off_px) < self->blobBestOff) {
+          self->blobBestOff = fabsf(off_px);
+          self->blobCw = wrap360(cw + CAM_X_SIGN * off_px * CAM_FOV_DEG / CAM_WIDTH - CAM_LAG_DEG);
+          self->blobFound = true;
+        }
+      }
+
+      bool done = cw >= SCAN_TOTAL_DEG;
+      bool timed_out = (lf_time_logical() - self->modeStart) > SCAN_TIMEOUT;
+      if (!done && !timed_out) return;
+
+      lf_set(motor.left_power, 0.0f);
+      lf_set(motor.right_power, 0.0f);
+
+      static char l0[17], l1[17], l2[17];
+      if (timed_out && cw < 0.0f) {
+        snprintf(l0, 17, "GYRO SIGN?");
+      } else if (timed_out) {
+        snprintf(l0, 17, "SCAN TIMEOUT");
+      } else {
+        snprintf(l0, 17, "SCAN DONE");
+      }
+      { lf_set(disp.line0, l0); screen_log(0, l0); }
+
+      int pick = choose_branch(self->blobFound, self->blobCw);
+      printf("           scan: %d branch(es) at", n_branches);
+      for (int i = 0; i < n_branches; i++) printf(" %d", (int)branch_cw[i]);
+      if (self->blobFound) printf("; blob at %d deg\n", (int)self->blobCw);
+      else printf("; no blob\n");
+      if (self->blobFound) snprintf(l1, 17, "br:%d blob:%3d", n_branches, (int)self->blobCw);
+      else                 snprintf(l1, 17, "br:%d blob:none", n_branches);
+      { lf_set(disp.line1, l1); screen_log(1, l1); }
+
+      if (pick < 0) {
+        // no lines found at all: just try to carry on
+        snprintf(l2, 17, "no branch!");
+        { lf_set(disp.line2, l2); screen_log(2, l2); }
+        lf_set_mode(LEAVE);
+        return;
+      }
+
+      self->targetCw = branch_cw[pick];
+      snprintf(l2, 17, "go:%3d %s", (int)self->targetCw, self->blobFound ? "blob" : "rand");
+      { lf_set(disp.line2, l2); screen_log(2, l2); }
+      lf_set_mode(ALIGN);
+    =}
+  }
+
+  // ---------------- turn (shortest way) toward the chosen branch ----------------
+  mode ALIGN {
+    reaction(reset) -> motor.left_power, motor.right_power {=
+      self->modeStart = lf_time_logical();
+      float cw = GYRO_SIGN * (self->scanStartHeading - self->heading);
+      float err = wrap180(self->targetCw - cw);
+      self->turnCw = err > 0.0f;
+      lf_set(motor.left_power,  self->turnCw ?  ALIGN_POWER : -ALIGN_POWER);
+      lf_set(motor.right_power, self->turnCw ? -ALIGN_POWER :  ALIGN_POWER);
+    =}
+
+    reaction(line.reflect) -> reset(ACQUIRE), reset(LEAVE) {=
+      float cw = GYRO_SIGN * (self->scanStartHeading - self->heading);
+      float err = wrap180(self->targetCw - cw);
+      if (fabsf(err) < ACQUIRE_WINDOW_DEG) {
+        lf_set_mode(ACQUIRE);
+      } else if ((lf_time_logical() - self->modeStart) > ALIGN_TIMEOUT) {
+        lf_set_mode(LEAVE);
+      }
+    =}
+  }
+
+  // ---------------- creep the last few degrees until the center sensor is on the line ----------------
+  mode ACQUIRE {
+    reaction(reset) -> motor.left_power, motor.right_power {=
+      lf_set(motor.left_power,  self->turnCw ?  ACQUIRE_POWER : -ACQUIRE_POWER);
+      lf_set(motor.right_power, self->turnCw ? -ACQUIRE_POWER :  ACQUIRE_POWER);
+    =}
+
+    reaction(line.reflect) -> reset(LEAVE) {=
+      float cw = GYRO_SIGN * (self->scanStartHeading - self->heading);
+      float err = wrap180(self->targetCw - cw);
+      float past = self->turnCw ? -err : err;   // > 0 once we have passed the target
+      if (center_black(line.reflect->value) || past > ACQUIRE_WINDOW_DEG) {
+        lf_set_mode(LEAVE);
+      }
+    =}
+  }
+
+  // ---------------- follow the new line for 0.4 s, ignoring the intersection we are still on ----------------
+  mode LEAVE {
+    reaction(reset) -> clear, motor.left_power, motor.right_power, disp.line0 {=
+      self->leftPower = self->rightPower = 0.1f;
+      self->err_prev = 0.0f;
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+      { lf_set(disp.line0, "LEAVING"); screen_log(0, "LEAVING"); }
+      lf_schedule(clear, SEC(0.4));
+    =}
+
+    reaction(line.reflect) -> motor.left_power, motor.right_power {=
+      float correction = compute_pd(line.reflect->value, self->err_prev);
+      self->err_prev = _compute_err(line.reflect->value);
+
+      self->leftPower = _clamp(self->leftPower + correction);
+      self->rightPower = _clamp(self->rightPower - correction);
+
+      lf_set(motor.left_power, self->leftPower);
+      lf_set(motor.right_power, self->rightPower);
+    =}
+
+    reaction(clear) -> reset(DRIVING) {=
+      lf_set_mode(DRIVING);
+    =}
+  }
+}
+
+main reactor {
+  robot = new Robot()
+}
