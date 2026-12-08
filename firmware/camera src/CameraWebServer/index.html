@@ -735,7 +735,7 @@
                         </section>
 
 
-                        <button style="margin:20px 10px 10px 10px;" id="save-settings" title="Not implemented yet" disabled>Save Settings</button>
+                        <button style="margin:20px 10px 10px 10px;" id="save-settings" title="Save current settings to the camera; they are re-applied on every boot">Save Settings</button>
                     </nav>
                 </div>
                 <figure>
@@ -857,6 +857,20 @@ document.addEventListener('DOMContentLoaded', function (event) {
       if(code != 200){
         alert('Error['+code+']: '+txt);
       }
+    });
+  }
+
+  const saveSettingsButton = document.getElementById('save-settings')
+  saveSettingsButton.onclick = () => {
+    saveSettingsButton.disabled = true
+    fetchUrl(`${baseHost}/save`, function(code, txt){
+      saveSettingsButton.disabled = false
+      if(code != 200){
+        alert('Error['+code+']: '+txt);
+        return
+      }
+      saveSettingsButton.innerHTML = 'Saved'
+      setTimeout(() => { saveSettingsButton.innerHTML = 'Save Settings' }, 1500)
     });
   }
 

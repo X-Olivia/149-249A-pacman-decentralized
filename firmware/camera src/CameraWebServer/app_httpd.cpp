@@ -24,6 +24,7 @@
 #include "board_config.h"
 #include <stdlib.h>
 #include <stdint.h>
+#include <Preferences.h>
 #include "BlobDetector.h"
 extern BlobDetector blob;
 
@@ -332,6 +333,8 @@ static esp_err_t parse_get(httpd_req_t *req, char **obuf) {
   return ESP_FAIL;
 }
 
+static int apply_setting(const char *variable, int val);
+
 static esp_err_t cmd_handler(httpd_req_t *req) {
   char *buf = NULL;
   char variable[32];
@@ -349,6 +352,17 @@ static esp_err_t cmd_handler(httpd_req_t *req) {
 
   int val = atoi(value);
   log_i("%s = %d", variable, val);
+  int res = apply_setting(variable, val);
+
+  if (res < 0) {
+    return httpd_resp_send_500(req);
+  }
+
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  return httpd_resp_send(req, NULL, 0);
+}
+
+static int apply_setting(const char *variable, int val) {
   sensor_t *s = esp_camera_sensor_get();
   int res = 0;
 
@@ -433,11 +447,99 @@ static esp_err_t cmd_handler(httpd_req_t *req) {
     res = -1;
   }
 
-  if (res < 0) {
+  return res;
+}
+//=================================================================================================================================================================================>
+//===SAVED SETTINGS (NVS)==============================================================================================================================================================================>
+// Settings persisted by /save and re-applied when reset. NVS key = name truncated to 15 chars.
+typedef struct {
+  const char *name;
+  int (*get)(sensor_t *s);
+} saved_setting_t;
+
+static const saved_setting_t SAVED_SETTINGS[] = {
+  {"awb",                  [](sensor_t *s) -> int { return s->status.awb; }},
+  {"agc",                  [](sensor_t *s) -> int { return s->status.agc; }},
+  {"aec",                  [](sensor_t *s) -> int { return s->status.aec; }},
+  {"aec2",                 [](sensor_t *s) -> int { return s->status.aec2; }},
+  {"quality",              [](sensor_t *s) -> int { return s->status.quality; }},
+  {"brightness",           [](sensor_t *s) -> int { return s->status.brightness; }},
+  {"contrast",             [](sensor_t *s) -> int { return s->status.contrast; }},
+  {"saturation",           [](sensor_t *s) -> int { return s->status.saturation; }},
+  {"special_effect",       [](sensor_t *s) -> int { return s->status.special_effect; }},
+  {"wb_mode",              [](sensor_t *s) -> int { return s->status.wb_mode; }},
+  {"awb_gain",             [](sensor_t *s) -> int { return s->status.awb_gain; }},
+  {"ae_level",             [](sensor_t *s) -> int { return s->status.ae_level; }},
+  {"aec_value",            [](sensor_t *s) -> int { return s->status.aec_value; }},
+  {"agc_gain",             [](sensor_t *s) -> int { return s->status.agc_gain; }},
+  {"gainceiling",          [](sensor_t *s) -> int { return s->status.gainceiling; }},
+  {"bpc",                  [](sensor_t *s) -> int { return s->status.bpc; }},
+  {"wpc",                  [](sensor_t *s) -> int { return s->status.wpc; }},
+  {"raw_gma",              [](sensor_t *s) -> int { return s->status.raw_gma; }},
+  {"lenc",                 [](sensor_t *s) -> int { return s->status.lenc; }},
+  {"hmirror",              [](sensor_t *s) -> int { return s->status.hmirror; }},
+  {"vflip",                [](sensor_t *s) -> int { return s->status.vflip; }},
+  {"dcw",                  [](sensor_t *s) -> int { return s->status.dcw; }},
+  {"colorbar",             [](sensor_t *s) -> int { return s->status.colorbar; }},
+  {"distance_threshold",   [](sensor_t *s) -> int { return blob.getDistThreshold(); }},
+  {"hue_threshold",        [](sensor_t *s) -> int { return blob.getHThreshold(); }},
+  {"saturation_threshold", [](sensor_t *s) -> int { return blob.getSThreshold(); }},
+  {"value_threshold",      [](sensor_t *s) -> int { return blob.getVThreshold(); }},
+  {"mask",                 [](sensor_t *s) -> int { return blob.getMask(); }},
+  {"rectangle",            [](sensor_t *s) -> int { return blob.getRectangle(); }},
+  {"target_color",         [](sensor_t *s) -> int { return blob.getTrackColor(); }},
+#if defined(LED_GPIO_NUM)
+  {"led_intensity",        [](sensor_t *s) -> int { return led_duty; }},
+#endif
+};
+
+#define SETTINGS_NAMESPACE "camcfg"
+
+// NVS keys are limited to 15 characters
+static void setting_name_to_nvs_key(const char *name, char key[16]) {
+  strncpy(key, name, 15);
+  key[15] = '\0';
+}
+
+static bool save_settings() {
+  sensor_t *s = esp_camera_sensor_get();
+  Preferences prefs; // this is the nvm storage
+
+  if (s == NULL || !prefs.begin(SETTINGS_NAMESPACE, false)) {
+    return false;
+  }
+  char key[16];
+  bool ok = true;
+  for (const saved_setting_t &setting : SAVED_SETTINGS) {
+    setting_name_to_nvs_key(setting.name, key);
+    ok &= prefs.putInt(key, setting.get(s)) > 0;
+  }
+  prefs.end();
+  return ok;
+}
+
+void load_camera_settings() {
+  Preferences prefs;
+  if (!prefs.begin(SETTINGS_NAMESPACE, true)) {
+    return;  // nothing has ever been saved
+  }
+  char key[16];
+  int loaded = 0;
+  for (const saved_setting_t &setting : SAVED_SETTINGS) {
+    setting_name_to_nvs_key(setting.name, key);
+    if (prefs.isKey(key) && apply_setting(setting.name, prefs.getInt(key)) >= 0) {
+      loaded++;
+    }
+  }
+  prefs.end();
+  Serial.printf("CAM:info=Loaded %d saved settings\n", loaded);
+}
+
+static esp_err_t save_handler(httpd_req_t *req) {
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  if (!save_settings()) {
     return httpd_resp_send_500(req);
   }
-
-  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   return httpd_resp_send(req, NULL, 0);
 }
 //=================================================================================================================================================================================>
@@ -448,7 +550,7 @@ static int print_reg(char *p, char *end, sensor_t *s, uint16_t reg, uint32_t mas
 }
 
 static esp_err_t status_handler(httpd_req_t *req) {
-  static char json_response[1024];
+  static char json_response[2048];
 
   sensor_t *s = esp_camera_sensor_get();
   char *p = json_response;
@@ -850,6 +952,19 @@ void startCameraServer() {
   #endif
   };
 
+  httpd_uri_t save_uri = {
+    .uri = "/save",
+    .method = HTTP_GET,
+    .handler = save_handler,
+    .user_ctx = NULL
+  #ifdef CONFIG_HTTPD_WS_SUPPORT
+      ,
+      .is_websocket = true,
+      .handle_ws_control_frames = false,
+      .supported_subprotocol = NULL
+  #endif
+  };
+
   ra_filter_init(&ra_filter, 20);
 
   log_i("Starting web server on port: '%u'", config.server_port);
@@ -865,6 +980,7 @@ void startCameraServer() {
     httpd_register_uri_handler(camera_httpd, &greg_uri);
     httpd_register_uri_handler(camera_httpd, &pll_uri);
     httpd_register_uri_handler(camera_httpd, &win_uri);
+    httpd_register_uri_handler(camera_httpd, &save_uri);
   }
 
   config.server_port += 1;

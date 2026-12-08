@@ -21,6 +21,8 @@ const char *ap_password = "pacman_is_the_best";
 void startCameraServer();
 void setupLedFlash();
 
+void load_camera_settings();
+
 BlobDetector blob;
 color_RGB565 BlobDetector::trackColor = color_RGB565(31, 0, 0); 
 int BlobDetector::hThreshold = 20;
@@ -116,6 +118,7 @@ void setup_camera(camera_config_t* config){
     setupLedFlash();
   #endif
 
+  load_camera_settings();
 }
 
 void setup_wifi(){
