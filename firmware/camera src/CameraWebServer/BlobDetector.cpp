@@ -177,10 +177,12 @@ int BlobDetector::detectBlobs(camera_fb_t* frame, std::vector<Blob> &currentBlob
   */
   const int distThresholdSq = distThreshold * distThreshold;
   const int width = frame->width;
+  const int height_mid = frame->height / 2;
   const int height = frame->height;
   uint16_t *pixels = reinterpret_cast<uint16_t *>(frame->buf);
 
-  for (int y = 0; y < height; y++ ) {
+  // y is inverted (so higher is lower on screen)
+  for (int y = height_mid; y < height; y++ ) {
     int rowOffset = y * width;
     for (int x = 0; x < width; x++ ) {
       int idx = rowOffset + x; // each pix 2 bytes
