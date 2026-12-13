@@ -17,7 +17,7 @@
 import asyncio
 from bleak import BleakClient, BleakScanner
 
-NAME = "149_G14_EV"
+NAME = "pacman_bt"
 FFE1 = "0000ffe1-0000-1000-8000-00805f9b34fb"  # HM-10 data characteristic
 
 def on_reply(_, data):
