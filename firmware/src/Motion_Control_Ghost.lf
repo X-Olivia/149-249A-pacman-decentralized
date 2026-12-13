@@ -337,6 +337,19 @@ reactor CameraPolicy (p_line: time= 20ms) {
     #define IDX_PATH_STRAIGHT 0
     #define IDX_PATH_LEFT 1
     #define IDX_PATH_RIGHT 3
+
+    // A move number that never matches (for when fewer than 3 moves are allowed)
+    #define NO_MOVE 99
+
+    // Whether a move (GO_STRAIGHT, TURN_LEFT_ONELINE, ...) has a path to take
+    static bool move_possible(bool *paths, int move) {
+      switch (move) {
+        case GO_STRAIGHT:        return paths[IDX_PATH_STRAIGHT];
+        case TURN_LEFT_ONELINE:  return paths[IDX_PATH_LEFT];
+        case TURN_RIGHT_ONELINE: return paths[IDX_PATH_RIGHT];
+        default:                 return false;
+      }
+    }
   =}
 
   motion_control = new Motion_control_line(p_line = p_line)
@@ -348,11 +361,23 @@ reactor CameraPolicy (p_line: time= 20ms) {
   logical action delay_turn: int
 
 
+  // Schedules the first of the three moves, in priority order, that has a path.
+  // Schedules nothing if none of them do. turn_action is delay_turn.
+  method schedule_move(turn_action: void*, paths: bool*, fst: int, snd: int, thrd: int) {=
+    int moves[3] = {fst, snd, thrd};
+    for (int i = 0; i < 3; i++) {
+      if (move_possible(paths, moves[i])) {
+        lf_schedule_int(turn_action, DELAY_NONE, moves[i]);
+        return;
+      }
+    }
+  =}
+
   reaction(startup) {=
     self->last_x = X_INVALID;
   =}
 
-  reaction(x) -> disp.line1 {= 
+  reaction(x) -> disp.line1 {=
     self->last_x = x->value;
     self->last_x_time = lf_time_logical();
     
@@ -371,51 +396,25 @@ reactor CameraPolicy (p_line: time= 20ms) {
 
   // need to schedule bc of cyclic reaction
   reaction (motion_control.paths, x) -> delay_turn {=
-    bool left_possible = motion_control.paths->value[IDX_PATH_LEFT];
-    bool right_possible = motion_control.paths->value[IDX_PATH_RIGHT];
-    bool straight_possible = motion_control.paths->value[IDX_PATH_STRAIGHT];
-    
+    bool *paths = motion_control.paths->value;
+
     // keep using the last reading until it's too old
     bool x_fresh = self->last_x != X_INVALID
                    && lf_time_logical() - self->last_x_time < X_MAX_AGE;
 
-    // if not detected recently, turn in a random direction
     if (!x_fresh) {
-      bool choice = rand() % 2; // coinflip
-      if (choice && left_possible) {
-        lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
-      } else if (right_possible) {
-        lf_schedule_int(delay_turn, DELAY_NONE, TURN_RIGHT_ONELINE);
-      } else if (left_possible) {
-        lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
-      }
-    } else {
-      if (self->last_x <= FOV_MIDPOINT - FOV_ERR) {
-        if (left_possible) {
-          lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
-        } else if (straight_possible) {
-          lf_schedule_int(delay_turn, DELAY_NONE, GO_STRAIGHT);
-        } else if (right_possible) {
-          lf_schedule_int(delay_turn, DELAY_NONE, TURN_RIGHT_ONELINE);
-        }
-      } 
-      else if (self->last_x <= FOV_MIDPOINT + FOV_ERR) {
-        if (straight_possible) {
-          lf_schedule_int(delay_turn, DELAY_NONE, GO_STRAIGHT);
-        } else if (left_possible) {
-          lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
-        } else if (right_possible) {
-          lf_schedule_int(delay_turn, DELAY_NONE, TURN_RIGHT_ONELINE);
-        }
+      // not detected recently: turn in a random direction
+      if (rand() % 2) {
+        schedule_move(delay_turn, paths, TURN_LEFT_ONELINE, TURN_RIGHT_ONELINE, NO_MOVE);
       } else {
-        if (right_possible) {
-          lf_schedule_int(delay_turn, DELAY_NONE, TURN_RIGHT_ONELINE);
-        } else if (straight_possible) {
-          lf_schedule_int(delay_turn, DELAY_NONE, GO_STRAIGHT);
-        } else if (left_possible) {
-          lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
-        }
+        schedule_move(delay_turn, paths, TURN_RIGHT_ONELINE, TURN_LEFT_ONELINE, NO_MOVE);
       }
+    } else if (self->last_x <= FOV_MIDPOINT - FOV_ERR) {
+      schedule_move(delay_turn, paths, TURN_LEFT_ONELINE, GO_STRAIGHT, TURN_RIGHT_ONELINE);
+    } else if (self->last_x <= FOV_MIDPOINT + FOV_ERR) {
+      schedule_move(delay_turn, paths, GO_STRAIGHT, TURN_LEFT_ONELINE, TURN_RIGHT_ONELINE);
+    } else {
+      schedule_move(delay_turn, paths, TURN_RIGHT_ONELINE, GO_STRAIGHT, TURN_LEFT_ONELINE);
     }
   =}
 }
