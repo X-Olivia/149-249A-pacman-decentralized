@@ -7,6 +7,14 @@
 #define RX_PIN 14
 #define TX_PIN 21
 
+// How often run mode grabs a frame and sends a blob reading (50 ms = 20 Hz)
+#define DETECT_PERIOD_MS 50
+
+// Press BOOT within this window after startup for tuning mode (WiFi + web UI)
+#define TUNING_BUTTON_PIN 0   // BOOT button
+#define TUNING_WINDOW_MS 2000
+bool tuning_mode = false;
+
 // ===========================
 // Select camera model in board_config.h
 // ===========================
@@ -31,6 +39,20 @@ int BlobDetector::vThreshold = 20;
 int BlobDetector::distThreshold = 25;
 bool BlobDetector::mask = true;
 bool BlobDetector::rectangle = true;
+
+// Runs blob detection on one frame and, if a blob is found, sends its center
+// and weight to the robot. Shared by run mode (loop) and the web stream.
+void detect_and_send(camera_fb_t *fb){
+  std::vector<Blob> currentBlobs;
+  int heaviest_idx = blob.detectBlobs(fb, currentBlobs);
+  if (heaviest_idx >= 0){
+    float x = -1;
+    float y = -1;
+    Blob& heaviest = currentBlobs[heaviest_idx];
+    heaviest.getCenter(x, y);
+    Serial1.printf("CAM:blob=%.2f,%.2f,%d\n", x, y, heaviest.weight);
+  }
+}
 
 void setup_camera(camera_config_t* config){
   config->ledc_channel = LEDC_CHANNEL_0;
@@ -78,6 +100,8 @@ void setup_camera(camera_config_t* config){
   #if CONFIG_IDF_TARGET_ESP32S3
       config->fb_count = 2;
   #endif
+    // Always read the newest frame (since loop() samples at a slower rate)
+    config->grab_mode = CAMERA_GRAB_LATEST;
     }
 
   #if defined(CAMERA_MODEL_ESP_EYE)
@@ -129,21 +153,60 @@ void setup_wifi(){
   Serial.println("CAM:info=WiFi AP started");
 }
 
+// Polls the BOOT button for TUNING_WINDOW_MS after startup. The button
+// must be pressed after reset.
+bool tuning_button_pressed(){
+  pinMode(TUNING_BUTTON_PIN, INPUT_PULLUP);
+  Serial.println("CAM:info=press BOOT for tuning");
+  uint32_t start = millis();
+  while (millis() - start < TUNING_WINDOW_MS) {
+    if (digitalRead(TUNING_BUTTON_PIN) == LOW) return true;
+    delay(10);
+  }
+  return false;
+}
+
 void setup() {
   Serial.begin(115200);
   Serial1.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
 
+  // poll a bit for tuning mode
+  tuning_mode = tuning_button_pressed();
+
   camera_config_t config; // must live in setup, otherwise overflow
   setup_camera(&config);
-  setup_wifi();
-  startCameraServer();
 
-  Serial1.print("CAM:ip=");
-  Serial1.print(WiFi.softAPIP());
-  Serial1.println();
+  if (tuning_mode) {
+    setup_wifi();
+    startCameraServer();
+    Serial.println("CAM:info=tuning mode");
+    Serial.print("CAM:ip=");
+    Serial.print(WiFi.softAPIP());
+    Serial.println();
+  } else {
+    blob.setMask(false);
+    blob.setRectangle(false);
+    Serial.println("CAM:info=run mode");
+  }
 }
 
 void loop() {
-  // Do nothing. Everything is done in another task by the web server
-  delay(10000);
+  if (tuning_mode) {
+    delay(10000); // web server uses camera
+    return;
+  }
+
+  static uint32_t last = 0;
+  uint32_t elapsed = millis() - last;
+  if (elapsed < DETECT_PERIOD_MS) delay(DETECT_PERIOD_MS - elapsed);
+  last = millis();
+
+  camera_fb_t *fb = esp_camera_fb_get(); // newest frame (GRAB_LATEST)
+  if (!fb) {
+    Serial.println("Camera capture failed");
+    delay(100);
+    return;
+  }
+  detect_and_send(fb);
+  esp_camera_fb_return(fb);
 }

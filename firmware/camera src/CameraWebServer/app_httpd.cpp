@@ -27,6 +27,7 @@
 #include <Preferences.h>
 #include "BlobDetector.h"
 extern BlobDetector blob;
+void detect_and_send(camera_fb_t *fb); // CameraWebServer.ino
 
 #if defined(ARDUINO_ARCH_ESP32) && defined(CONFIG_ARDUHAL_ESP_LOG)
 #include "esp32-hal-log.h"
@@ -249,15 +250,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
     } else {
       _timestamp.tv_sec = fb->timestamp.tv_sec;
       _timestamp.tv_usec = fb->timestamp.tv_usec;
-      std::vector<Blob> currentBlobs;
-      int heaviest_idx = blob.detectBlobs(fb, currentBlobs);
-      if (heaviest_idx >= 0){
-        float x = -1;
-        float y = -1;
-        Blob& heaviest = currentBlobs[heaviest_idx];
-        heaviest.getCenter(x, y);
-        Serial1.printf("CAM:blob=%.2f,%.2f,%d\n", x, y, heaviest.weight);
-      }
+      detect_and_send(fb);
       bool jpeg_converted = frame2jpg(fb, 80, &_jpg_buf, &_jpg_buf_len);
       esp_camera_fb_return(fb);
       fb = NULL;

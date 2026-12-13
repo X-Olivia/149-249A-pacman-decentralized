@@ -330,14 +330,16 @@ reactor CameraPolicy (p_line: time= 20ms) {
     #define TURN_RIGHT_ONELINE (-1)
 
     #define FOV_MIDPOINT (90.0f)
+    #define FOV_ERR (20.0f)
 
     #define IDX_PATH_STRAIGHT 0
     #define IDX_PATH_LEFT 1
     #define IDX_PATH_RIGHT 3
   =}
 
-  motion_control = new Motion_control_line(p_line = p_line);
-
+  motion_control = new Motion_control_line(p_line = p_line)
+  disp = new Display()
+  
   input x: float
   state last_x: float
   logical action delay_turn: int
@@ -347,7 +349,12 @@ reactor CameraPolicy (p_line: time= 20ms) {
     self->last_x = X_INVALID;
   =}
 
-  reaction(x) {= self->last_x = x->value; =}
+  reaction(x) -> disp.line1 {= 
+    self->last_x = x->value;
+    static char buf_x[17];
+    snprintf(buf_x, 17, "x: %.2f", self->last_x);
+    lf_set(disp.line1, buf_x);
+  =}
 
   reaction (delay_turn) -> motion_control.turn {=
     lf_set(motion_control.turn, delay_turn->value);
@@ -371,11 +378,20 @@ reactor CameraPolicy (p_line: time= 20ms) {
         lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
       }
     } else {
-      if (self->last_x <= FOV_MIDPOINT) {
+      if (self->last_x <= FOV_MIDPOINT - FOV_ERR) {
         if (left_possible) {
           lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
         } else if (straight_possible) {
           lf_schedule_int(delay_turn, DELAY_NONE, GO_STRAIGHT);
+        } else if (right_possible) {
+          lf_schedule_int(delay_turn, DELAY_NONE, TURN_RIGHT_ONELINE);
+        }
+      } 
+      else if (self->last_x <= FOV_MIDPOINT + FOV_ERR) {
+        if (straight_possible) {
+          lf_schedule_int(delay_turn, DELAY_NONE, GO_STRAIGHT);
+        } else if (left_possible) {
+          lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
         } else if (right_possible) {
           lf_schedule_int(delay_turn, DELAY_NONE, TURN_RIGHT_ONELINE);
         }
