@@ -100,6 +100,7 @@ reactor Motion_control_line (p_line: time = 20ms) {
 
   input turn: int
   input stop: bool
+  input pow_default: float
   output paths: bool[4]
   motor = new Motors()
   line = new Line()
@@ -107,6 +108,8 @@ reactor Motion_control_line (p_line: time = 20ms) {
 
   timer t(0, p_line)
   logical action clear
+
+  state last_pow_default_inp: float = 0.1
 
   state leftPower: float = 0
   state rightPower: float = 0
@@ -193,6 +196,10 @@ reactor Motion_control_line (p_line: time = 20ms) {
     self->last_cmd = turn->value;  
   =}
 
+  reaction(pow_default) {=
+    self->last_pow_default_inp = pow_default->value;
+  =}
+
   initial mode CALIBRATE {
     reset state count: int = 0
     timer seconds(0, 1 s)  // Timer used to display seconds.
@@ -237,7 +244,7 @@ reactor Motion_control_line (p_line: time = 20ms) {
 
   mode DRIVE {
     reaction(reset) -> motor.left_power, motor.right_power {=
-      SET_MOTORS(DEFAULT_POWER, DEFAULT_POWER);
+      SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
       self->prevState = 0;
     =}
     reaction(stop) -> reset(STOP){=
@@ -252,13 +259,13 @@ reactor Motion_control_line (p_line: time = 20ms) {
         return;
       } 
       float correction = compute_pd(self->smoothenedLines);
-      SET_MOTORS(DEFAULT_POWER + correction, DEFAULT_POWER - correction);
+      SET_MOTORS(self->last_pow_default_inp + correction, self->last_pow_default_inp - correction);
     =}
   }
   // GO forward 
   mode INTERSECTION {
     reaction(reset) -> motor.left_power, motor.right_power{=
-      SET_MOTORS(DEFAULT_POWER, DEFAULT_POWER);
+      SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
     =}
     reaction(stop) -> reset(STOP){=
       if (stop->value) {
@@ -295,7 +302,7 @@ reactor Motion_control_line (p_line: time = 20ms) {
         } else {
           self->num_turn = abs(self->last_cmd);
           int sign = (self->last_cmd > 0) ? 1 : -1;
-          self->leftPower = -DEFAULT_POWER * sign;
+          self->leftPower = -DEFAULT_POWER * sign; // kept at DEFAULT_POWER on purpose
           self->rightPower = DEFAULT_POWER * sign;
           SET_MOTORS(self->leftPower, self->rightPower);
           self->cmd_accepted = true;
@@ -321,6 +328,8 @@ reactor Motion_control_line (p_line: time = 20ms) {
 
 reactor CameraPolicy (p_line: time= 20ms) {
   preamble {=
+    #include <math.h>
+
     #define X_INVALID (-1.0f)
 
     #define DELAY_NONE 0
@@ -334,6 +343,19 @@ reactor CameraPolicy (p_line: time= 20ms) {
     #define FOV_ERR (30.0f)
 
     #define X_MAX_AGE MSEC(2000)
+
+    #define POW_FULL 0.10f
+    #define POW_REDUCED 0.07f   // lowest power that reliably starts from rest
+
+    #define MAX_THRESH_AGE 5.0f
+
+    // At or below this distance: slowest speed, and a U-turn
+    #define MIN_THRESH_DIST_CM 30.0f
+
+    // A U-turn needs a reading at most this old
+    #define UTURN_MAX_DIST_AGE SEC(1)
+    // After a U-turn, no other move is scheduled for this long
+    #define UTURN_HOLD SEC(5)
 
     #define IDX_PATH_STRAIGHT 0
     #define IDX_PATH_LEFT 1
@@ -358,10 +380,15 @@ reactor CameraPolicy (p_line: time= 20ms) {
   
   input x: float
   input dist: float  // UWB distance to the other ghost (cm)
-  state last_x: float
+  state last_x: float = 0
   state last_x_time: time = 0
+
+  state last_dist: float = 0
+  state last_dist_time: time = 0
+  timer t_dist_check(0, 100 ms)
+
   state driving: bool = false  // false during calibration, which uses line3 for its countdown
-  state last_dist_display: time = 0
+  state hold_until: time = 0   // no moves are scheduled before this time (after a U-turn)
   logical action delay_turn: int
 
 
@@ -398,9 +425,48 @@ reactor CameraPolicy (p_line: time= 20ms) {
     lf_set(motion_control.turn, delay_turn->value);
   =}
 
+  reaction(t_dist_check) -> motion_control.pow_default, disp.line3 {=
+    float time_wout_msmt = (lf_time_logical() - self->last_dist_time) / 1e9f;  // LF time is in ns
+
+    float frac_age = fminf(time_wout_msmt / MAX_THRESH_AGE, 1.0f);                // higher means more stale
+    float frac_dist = fminf(MIN_THRESH_DIST_CM / (self->last_dist + 1.0f), 1.0f);
+    float frac = fmaxf(frac_age, frac_dist);
+
+    float power = POW_FULL - ((POW_FULL - POW_REDUCED) * frac);
+
+    if (self->driving) {
+      static char buf_dist[17];
+      if (lf_time_logical() - self->last_dist_time < SEC(5)) {
+        snprintf(buf_dist, 17, "d: %.1f cm", self->last_dist);
+        lf_set(disp.line3, buf_dist);
+      } else {
+        lf_set(disp.line3, "d: ---");
+      }
+
+      lf_set(motion_control.pow_default, power);
+    }
+  =}
+
   // need to schedule bc of cyclic reaction
+  // Only runs when Motion_control_line sends paths (not during TURN), so a U-turn
+  // is only requested when the robot can act on it.
   reaction (motion_control.paths, x) -> delay_turn {=
     bool *paths = motion_control.paths->value;
+    instant_t now = lf_time_logical();
+
+    // The other ghost is close: U-turn. Next to a left branch this turns left instead.
+    bool dist_fresh = self->last_dist_time != 0  // a reading has arrived
+                      && now - self->last_dist_time < UTURN_MAX_DIST_AGE;
+    if (dist_fresh && self->last_dist <= MIN_THRESH_DIST_CM && now >= self->hold_until) {
+      lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
+      self->hold_until = now + UTURN_HOLD;
+      return;
+    }
+
+    // don't allow overwrites when only straight is possible
+    if (now < self->hold_until && (!move_possible(paths, TURN_LEFT_ONELINE) && !move_possible(paths, TURN_RIGHT_ONELINE))) {
+      return;
+    }
 
     // keep using the last reading until it's too old
     bool x_fresh = self->last_x != X_INVALID
@@ -430,16 +496,9 @@ reactor CameraPolicy (p_line: time= 20ms) {
     self->driving = true;
   =}
 
-  reaction(dist) -> disp.line3 {=
-    // redrawing the display is slow, so update it at most 5 times per second
-    if (!self->driving || lf_time_logical() - self->last_dist_display < MSEC(200)) {
-      return;
-    }
-    self->last_dist_display = lf_time_logical();
-
-    static char buf_dist[17];
-    snprintf(buf_dist, 17, "d: %.1f cm", dist->value);
-    lf_set(disp.line3, buf_dist);
+  reaction(dist) {=
+    self->last_dist = dist->value;
+    self->last_dist_time = lf_time_logical();
   =}
 }
 
