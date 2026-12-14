@@ -2,10 +2,20 @@
 #include "esp_camera.h"
 #include <WiFi.h>
 #include "BlobDetector.h"
+#include "UWB.h"
 
 
 #define RX_PIN 14
 #define TX_PIN 21
+
+// 1: send CAM:/UWB: lines to the USB Serial Monitor (for testing without the robot)
+// 0: send them over UART (Serial1) to the Pololu
+#define DEBUG_TO_SERIAL_MONITOR 0
+#if DEBUG_TO_SERIAL_MONITOR
+  #define ROBOT_OUT Serial
+#else
+  #define ROBOT_OUT Serial1
+#endif
 
 // How often run mode grabs a frame and sends a blob reading (50 ms = 20 Hz)
 #define DETECT_PERIOD_MS 50
@@ -50,7 +60,7 @@ void detect_and_send(camera_fb_t *fb){
     float y = -1;
     Blob& heaviest = currentBlobs[heaviest_idx];
     heaviest.getCenter(x, y);
-    Serial1.printf("CAM:blob=%.2f,%.2f,%d\n", x, y, heaviest.weight);
+    ROBOT_OUT.printf("CAM:blob=%.2f,%.2f,%d\n", x, y, heaviest.weight);
   }
 }
 
@@ -186,6 +196,7 @@ void setup() {
   } else {
     blob.setMask(false);
     blob.setRectangle(false);
+    uwb_setup();  // run mode only: WiFi is off, so less load on the 3.3 V supply
     Serial.println("CAM:info=run mode");
   }
 }
@@ -200,6 +211,16 @@ void loop() {
   uint32_t elapsed = millis() - last;
   if (elapsed < DETECT_PERIOD_MS) delay(DETECT_PERIOD_MS - elapsed);
   last = millis();
+
+  // One complete UWB exchange (a few ms), done before the camera so camera
+  // work can never land in the middle of a ranging exchange.
+  float uwb_raw = 0, uwb_cm = 0;
+  if (uwb_range(uwb_raw, uwb_cm)) {
+    ROBOT_OUT.printf("UWB:%.1f\n", uwb_cm);
+#if DEBUG_TO_SERIAL_MONITOR
+    Serial.printf("  (raw %.1f cm)\n", uwb_raw);
+#endif
+  }
 
   camera_fb_t *fb = esp_camera_fb_get(); // newest frame (GRAB_LATEST)
   if (!fb) {

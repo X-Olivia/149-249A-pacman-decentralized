@@ -11,6 +11,7 @@ import Motors from "lib/Motors.lf"
 import Line from "lib/Line.lf"
 import Camera from "lib/Camera.lf"
 import UART from "lib/UART.lf"
+import UWB from "lib/UWB.lf"
 
 preamble{=
   #include <stdint.h>
@@ -356,8 +357,11 @@ reactor CameraPolicy (p_line: time= 20ms) {
   disp = new Display()
   
   input x: float
+  input dist: float  // UWB distance to the other ghost (cm)
   state last_x: float
   state last_x_time: time = 0
+  state driving: bool = false  // false during calibration, which uses line3 for its countdown
+  state last_dist_display: time = 0
   logical action delay_turn: int
 
 
@@ -417,6 +421,26 @@ reactor CameraPolicy (p_line: time= 20ms) {
       schedule_move(delay_turn, paths, TURN_RIGHT_ONELINE, GO_STRAIGHT, TURN_LEFT_ONELINE);
     }
   =}
+
+  // These must come after the reaction that sets motion_control.turn, otherwise
+  // LF sees a causality loop (paths -> turn -> paths).
+
+  // paths are only sent once calibration is done and the robot is driving
+  reaction(motion_control.paths) {=
+    self->driving = true;
+  =}
+
+  reaction(dist) -> disp.line3 {=
+    // redrawing the display is slow, so update it at most 5 times per second
+    if (!self->driving || lf_time_logical() - self->last_dist_display < MSEC(200)) {
+      return;
+    }
+    self->last_dist_display = lf_time_logical();
+
+    static char buf_dist[17];
+    snprintf(buf_dist, 17, "d: %.1f cm", dist->value);
+    lf_set(disp.line3, buf_dist);
+  =}
 }
 
 main reactor {
@@ -427,4 +451,8 @@ main reactor {
   cam_policy = new CameraPolicy()
 
   camera.x -> cam_policy.x
+
+  uwb = new UWB()
+  uart.uwb_out -> uwb.uart_data
+  uwb.dist -> cam_policy.dist
 }
