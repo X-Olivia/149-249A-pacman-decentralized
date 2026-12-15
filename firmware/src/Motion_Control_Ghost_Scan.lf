@@ -1,79 +1,5 @@
-/**
- * Ghost with a 360-degree scan at every intersection, using line counting (no gyro).
- *
- * ============================================================================
- * WHERE EACH PART COMES FROM
- * ============================================================================
- * Every section below is tagged with its source:
- *
- *   [Ghost]          Motion_Control_Ghost.lf (camera_new_s3cam_yacqub branch).
- *                    This file is a copy of it with the turn decisions replaced
- *                    by the scan. Its Motion_control_line and CameraPolicy are
- *                    the base for the two reactors here.
- *   [MotionControl]  Motion_control.lf. Same Motion_control_line code as [Ghost]
- *                    (line following, INTERSECTION, line-counted TURN), so where
- *                    [Ghost] is cited, the same code is also in this file.
- *   [BlobLineFollow] BlobLineFollow.lf, the gyro-based scan written earlier in
- *                    this project (on Desktop/firmware and the team's blob-scan
- *                    branch). The scan idea and the camera handling come from it.
- *   [New]            Written for this file. Mostly the parts that replace the
- *                    gyro: knowing which path is which while counting lines, and
- *                    working out where Pacman was from the timing.
- *   "(adapted)" means the code was taken from that file and changed a little.
- *
- * ============================================================================
- * THE FSM (modes of Motion_control_scan)
- * ============================================================================
- *   CALIBRATE    (initial) motors off for 5 s while the line sensors calibrate
- *   DRIVE        PD line following; watches for an intersection and the UWB
- *   INTERSECTION drive straight across the crossing, noting which paths exist
- *   SCAN         spin left through all N paths, counting lines and watching
- *                the camera for Pacman, then choose a path
- *   TURN         spin left or right a given number of lines
- *   LEAVE        drive straight off the crossing
- *   STOP         motors off (the `stop` input is not connected, so never used)
- *
- * Transitions (condition / action):
- *   CALIBRATE    -> DRIVE         5 s passed / stop calibrating
- *   DRIVE        -> TURN          other ghost within 30 cm, no U-turn in 5 s
- *                                 / U-turn: turn left 1 line
- *   DRIVE        -> INTERSECTION  left or right path seen, or line ahead ends
- *                                 / remember left, right
- *   DRIVE       <-> STOP          stop = true / stop = false
- *   INTERSECTION -> SCAN          outer sensors clear, or 0.8 s
- *                                 / front = center sensor on a line, N = paths
- *   SCAN         -> TURN          N lines counted, chosen path is not the
- *                                 current line / turn the shorter way to it
- *   SCAN         -> LEAVE         N lines counted, already on the chosen path
- *   SCAN         -> TURN          10 s timeout / turn left 1 line
- *   TURN         -> LEAVE         lines counted, or 6 s timeout / motors off
- *   LEAVE        -> DRIVE         outer sensors clear, or 0.8 s
- *
- * CameraPolicy has no modes. It runs alongside the FSM, setting the driving
- * power from the UWB distance, flagging when the other ghost is close, and
- * passing Pacman's position from the camera to Motion_control_scan.
- *
- * ============================================================================
- * HOW THE SCAN WORKS
- * ============================================================================
- * At an intersection:
- *   1. INTERSECTION: drive forward until both outer sensors are off the crossing,
- *      remembering which paths exist (left, right, front; back always exists).
- *   2. SCAN: turn LEFT (counter-clockwise) and count lines. Turning left from the
- *      way we were facing, the lines come in this order:
- *          left (90 deg), back (180), right (270), front (360)
- *      so with N paths, N lines = a full turn (ending on the front line, or on
- *      the last path if there is no front). Meanwhile the camera watches for Pacman.
- *   3. Pick a path:
- *        - Pacman seen   -> the path closest to where Pacman was
- *        - Pacman unseen -> a random path, not back (unless back is the only one)
- *   4. TURN: count lines left or right (the shorter way) to that path.
- *   5. LEAVE: drive straight until the outer sensors are clear, then DRIVE.
- *
- * Where Pacman was: each line crossing is at a known angle (90/180/270/360, which
- * assumes a grid of right-angle paths), so the time of the camera reading is
- * turned into an angle by interpolating between the crossing times.
- */
+ // Ghost with a 360-degree scan at every intersection, using line counting (no gyro).
+ 
 target C {
   platform: {
     name: "rp2040",
@@ -82,8 +8,6 @@ target C {
   single-threaded: true
 }
 
-// [Ghost] Same imports as Motion_Control_Ghost.lf. Camera, UART and UWB parse the
-// "CAM:" and "UWB:" lines the ESP32 sends over UART0.
 import Display from "lib/Display.lf"
 import Motors from "lib/Motors.lf"
 import Line from "lib/Line.lf"
@@ -91,7 +15,7 @@ import Camera from "lib/Camera.lf"
 import UART from "lib/UART.lf"
 import UWB from "lib/UWB.lf"
 
-// [Ghost] Circular buffer type for averaging the last MAX_ENTRIES readings of each
+//   Circular buffer type for averaging the last MAX_ENTRIES readings of each
 // line sensor (used by updatePaths), so one noisy reading doesn't trigger anything.
 preamble {=
   #include <stdint.h>
@@ -107,10 +31,9 @@ preamble {=
 =}
 
 /**
- * The FSM. Drives the motors from the line sensors, moving between the modes
+ * Drives the motors from the line sensors, moving between the modes
  * listed at the top of the file.
- * [Ghost] Based on Motion_control_line from Motion_Control_Ghost.lf (renamed
- * because its TURN decisions are replaced by SCAN / TURN / LEAVE).
+ * Based on Motion_control_line from Motion_Control_Ghost.lf
  */
 reactor Motion_control_scan(p_line: time = 20 ms) {
   preamble {=
@@ -121,18 +44,17 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     #include "pico/stdlib.h"
     #include "pico/stdio_uart.h"
 
-    // ---------------- line following ----------------
-    // [Ghost] Power limits, black threshold and PD gains from Motion_control_line.
+    // From Line-Following
+    // Power limits, black threshold and PD gains from Motion_control_line.
     #define MIN_POWER 0.01f
     #define MAX_POWER 0.20f
     #define DEFAULT_POWER 0.1f
 
     #define THRESHOLD_BLACK 200
-    // [Ghost] INTERSECTION's "past the crossing" test (value[0] < 160 && value[4] < 160).
-    #define OUTER_CLEAR 160          // both outer sensors below this = past the crossing
+    // INTERSECTION's "past the crossing" test (value[0] < 160 && value[4] < 160).
+    #define OUTER_CLEAR 160
 
-    // [Ghost] / [MotionControl] Line-counting thresholds from Motion_control_line's
-    // TURN mode: a line counts after the center sensor reads white (< 180), then black (> 600).
+    // Line-counting thresholds from Motion_control_line's
     #define LINE_BLACK 600
     #define LINE_WHITE (THRESHOLD_BLACK - 20)
 
@@ -140,7 +62,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     #define K_D (K_P * 12)
     #define SET_MOTORS(lp, rp) set_motors(motor.left_power, motor.right_power, (lp), (rp))
 
-    // [Ghost] Line-following helpers, unchanged.
+    // Line-following helpers
     float _clamp(float v) {
       return fminf(MAX_POWER, fmaxf(MIN_POWER, v));
     }
@@ -163,44 +85,34 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
       return err;
     }
 
-    // [Ghost] Sensor checks: sensor 2 is the center (front), 0 the left end, 4 the right end.
+    // Sensor checks
     bool is_front_black(uint16_t *ir_vals) { return (ir_vals[2] > THRESHOLD_BLACK); }
     bool is_left_black(uint16_t *ir_vals)  { return (ir_vals[0] > THRESHOLD_BLACK); }
     bool is_right_black(uint16_t *ir_vals) { return (ir_vals[4] > THRESHOLD_BLACK); }
 
-    // [Ghost] (adapted) DRIVE's exit condition to INTERSECTION. Motion_Control_Ghost.lf
-    // went to INTERSECTION when the line ahead ended or when CameraPolicy sent a turn
-    // after seeing a side path; here the side-path check is done directly.
-    // Uses the smoothed readings, so a short wobble off the line doesn't count.
+    // DRIVE's exit condition to INTERSECTION from Motion_Control_Ghost.lf
     bool intersection_seen(uint16_t *smoothed) {
       return is_left_black(smoothed) || is_right_black(smoothed) || !is_front_black(smoothed);
     }
 
-    // ---------------- turning / scan ----------------
-    // [New] Spin power and time limits for SCAN / TURN / INTERSECTION / LEAVE.
-    // (Motion_control_line turned at DEFAULT_POWER = 0.1 with no time limits.)
-    #define TURN_POWER       0.08f          // spin power for scans and turns (was 0.1); slower so lines aren't missed
-    #define INTERSECTION_MAX MSEC(800)      // never drive forward longer than this before scanning
+    // Other constants
+    #define TURN_POWER       0.08f
+    #define INTERSECTION_MAX MSEC(800)
     #define SCAN_TIMEOUT     SEC(10)
     #define TURN_TIMEOUT     SEC(6)
     #define LEAVE_MAX        MSEC(800)
 
-    // ---------------- camera ----------------
-    // [BlobLineFollow] Camera constants. The image center (120 px) is the same as
-    // Motion_Control_Ghost.lf's FOV_MIDPOINT [Ghost].
-    #define CAM_CENTER_X    120.0f   // 240 x 240 frame (same midpoint as the old FOV_MIDPOINT)
+    // Camera constants from BlobLineFollow. The image center (120 px) is from Motion_Control_Ghost.lf's FOV_MIDPOINT
+    #define CAM_CENTER_X    120.0f   // 240 x 240 frame
     #define CAM_DEG_PER_PX  0.25f    // ~60 deg field of view / 240 px
     #define CAM_X_SIGN      1.0f     // -1.0f if it picks the path on the wrong side of Pacman
     #define CAM_LAG_DEG     8.0f     // the robot keeps turning while a frame is processed and sent
     #define BLOB_MIN_WEIGHT 20       // ignore blobs smaller than this many pixels
 
-    // ---------------- UWB ----------------
-    // [Ghost] Same 5 s hold after a U-turn as Motion_Control_Ghost.lf's CameraPolicy.
+    // UWB
     #define UTURN_HOLD SEC(5)        // after a U-turn, no other U-turn for this long
 
-    // [New] The paths at the current intersection, filled in by build_paths when
-    // SCAN starts and used to tell which path each counted line belongs to.
-    // Stored in the order a LEFT turn crosses them.
+    // The paths at the current intersection
     // Angles are degrees turned left from the way the robot was facing.
     static float path_ang[4];
     static char path_name[4];
@@ -208,8 +120,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     static int n_paths = 0;
     static int n_crossed = 0;
 
-    // [New] Called on entering SCAN: lists the paths in left-turn order
-    // (left, back, right, front). Back is always there.
+    // Lists the paths in left-turn order
     static void build_paths(bool left, bool right, bool front) {
       n_paths = 0;
       if (left)  { path_ang[n_paths] =  90.0f; path_name[n_paths++] = 'L'; }
@@ -219,7 +130,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
       n_crossed = 0;
     }
 
-    // [New] Replaces the gyro heading from [BlobLineFollow]. Works out how far the
+    // Replaces the gyro heading from BlobLineFollow. Works out how far the
     // robot had turned at time t, using the times the scan crossed each line
     // (each line is at a known angle).
     // Angle (degrees turned left) at time t, interpolated between line crossings.
@@ -239,16 +150,15 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
       return prev_a;   // after the last crossing the robot has stopped
     }
 
-    // [New] Angle between two headings, 0 to 180 degrees.
+    // Angle between two headings, 0 to 180 degrees.
     static float ang_dist(float a, float b) {
       float d = fmodf(fabsf(a - b), 360.0f);
       return d > 180.0f ? 360.0f - d : d;
     }
 
-    // Chooses the path when SCAN finishes (decides SCAN -> TURN vs SCAN -> LEAVE).
-    // [New] Pacman seen: the path closest to Pacman.
-    // [BlobLineFollow] (adapted) Pacman not seen: a random path, not back.
-    // Index (into path_*) of the path to take.
+    // Chooses the path when SCAN finishes
+    // If Pacman is seen, choose the path closest to Pacman.
+    // If Pacman not seen, choose a random path that isn't backwards
     static int choose_path(bool blob_found, float blob_ang) {
       if (blob_found) {
         int best = 0;
@@ -259,7 +169,6 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
         }
         return best;
       }
-      // No Pacman: random path, not back unless it is the only one
       int options[4];
       int n = 0;
       for (int i = 0; i < n_paths; i++) {
@@ -270,10 +179,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     }
   =}
 
-  // Inputs from CameraPolicy (and the unconnected stop input), output to it.
-  // [Ghost] stop, pow_default and paths are from Motion_control_line.
-  // [New] blob_x, blob_w and ghost_close replace Motion_control_line's `turn` input:
-  // CameraPolicy now passes on what it knows instead of choosing turns.
+  // CameraPolicy passes on what it knows instead of choosing turns.
   input blob_x: float        // Pacman's x in the camera image (only sent when a blob is seen)
   input blob_w: int          // its size in pixels
   input ghost_close: bool    // the other ghost is within MIN_THRESH_DIST_CM (UWB)
@@ -281,18 +187,18 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   input pow_default: float
   output paths: bool[4]
 
-  // [Ghost] Motors, line sensors and display.
+  // Normal
   motor = new Motors()
   line = new Line()
   disp = new Display()
 
-  // [Ghost] Reads the line sensors every 20 ms; each reading drives the mode reactions.
+  // Line sensor timer
   timer t(0, p_line)
 
-  // [Ghost] Driving power from CameraPolicy (0.07 to 0.10).
+  // Driving power
   state last_pow_default_inp: float = 0.1
 
-  // [Ghost] Line-following state.
+  // For line following
   state leftPower: float = 0
   state rightPower: float = 0
 
@@ -301,32 +207,30 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   state pathsArray: line_arr_list_t
   state err_prev: float = 0.0
 
-  // [BlobLineFollow] (adapted) Latest camera reading, and [New] the UWB flag.
-  // camera and UWB readings
+  // Latest camera reading, and the UWB flag from BlobLineFollow
   state blobX: float = -1.0
   state blobW: int = 0
   state blobTime: time = 0
-  state blobNew: bool = false        // a blob reading arrived and hasn't been used yet
+  state blobNew: bool = false
   state ghostClose: bool = false
   state uturnHoldUntil: time = 0
 
-  // [New] State for INTERSECTION, SCAN and TURN.
-  // intersection / scan / turn bookkeeping
+  // State for INTERSECTION, SCAN and TURN.
   state modeStart: time = 0
   state seenLeft: bool = false
   state seenRight: bool = false
   state frontNow: bool = false
   state lastFront: bool = false
-  state cntWhite: int = 0            // line counting, as in Motion_control_line's TURN
+  state cntWhite: int = 0   
   state cntBlack: int = 0
   state blobFound: bool = false
-  state blobBestOff: float = 1000.0  // |x - center| of the best reading so far
+  state blobBestOff: float = 1000.0  
   state blobBestX: float = 0.0
   state blobBestTime: time = 0
-  state turnLines: int = 0           // lines to count in TURN
+  state turnLines: int = 0   
   state turnLeft: bool = true
 
-  // [Ghost] Methods for the circular buffers (sensor averaging). line_arr_reset
+  // Methods for the circular buffers (sensor averaging)
   // clears all MAX_ENTRIES slots instead of only the used ones.
   method line_arr_reset(index: int) {=
     line_arr* arr = &self->pathsArray[index];
@@ -360,19 +264,16 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     }
   =}
 
-  // [Ghost] PD steering correction.
-  // States: self->err_prev
+  // PD steering correction
   method compute_pd(ir_vals: uint16_t*): float {=
     float err_curr = _compute_err(ir_vals);
     float P = K_P * err_curr;
     float D = K_D * (err_curr - self->err_prev);
     self->err_prev = err_curr;
-    return P + D; // this is the correction value
+    return P + D;
   =}
 
-  // [Ghost] Sets both motors (the sign gives the direction, the size is clamped).
-  // Outputs: motor.left_power and motor.right_power
-  // States: self->leftPower, self->rightPower
+  // Sets both motors
   method set_motors(left_motor: _motors_left_power_t*, right_motor: _motors_right_power_t*, left_power: float, right_power: float) {=
     int leftSign = (left_power > 0) - (left_power < 0);
     int rightSign = (right_power > 0) - (right_power < 0);
@@ -382,8 +283,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     lf_set(right_motor, rightSign * self->rightPower);
   =}
 
-  // [Ghost] Adds a reading to the averages and sends the available paths
-  // ([0] front, [1] left, [2] back, always true, [3] right) to CameraPolicy.
+  //   Adds a reading to the averages and sends the available paths to CameraPolicy.
   method updatePaths(line_reflect: uint16_t*, path: _motion_control_scan_paths_t*) {=
     for (int x = 0; x < NUM_IR_SENSORS; x++) {
       line_arr_add_val(x, line_reflect[x]);
@@ -399,10 +299,6 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     lf_set_present(path);
   =}
 
-  // [Ghost] / [MotionControl] (adapted) The line-counting code from
-  // Motion_control_line's TURN mode, moved into a method so both SCAN and TURN can use it.
-  // Line counting while turning, same rule as Motion_control_line's TURN:
-  // a line counts once the center sensor has been on white and then reads black.
   // Returns true on the reading where a new line is counted.
   method count_line(center: uint16_t): bool {=
     if (self->cntWhite > self->cntBlack && center > LINE_BLACK) {
@@ -414,29 +310,25 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     return false;
   =}
 
-  // [Ghost] (adapted) Motion_control_line reset these counters by declaring them
-  // `reset state` in TURN; here they are shared by SCAN and TURN.
+  // From Motion_control_line reset these counters by declaring them
   method reset_count() {=
     self->cntWhite = 0;
     self->cntBlack = 0;
   =}
 
-  // [BlobLineFollow] Same startup step as BlobLineFollow.lf.
+  // Startup
   reaction(startup) {=
     // printf also goes out UART0 (the 9600-baud camera link) by default, where every
     // line blocks the control loop for tens of ms. Keep printf on USB only.
     stdio_set_driver_enabled(&stdio_uart, false);
   =}
 
-  // [Ghost] Trigger a line-sensor reading every 20 ms.
+  //   Trigger line-sensor reading
   reaction(t) -> line.trigger {=
     lf_set(line.trigger, true);
   =}
 
-  // [New] Store the inputs from CameraPolicy. SCAN reads the camera values; DRIVE
-  // reads ghostClose; DRIVE, INTERSECTION and LEAVE drive at the stored power.
-  // These input reactions come before the mode reactions so the values are up to
-  // date when the modes run (and so LF sees no causality loop through `paths`).
+  // Store the inputs from CameraPolicy
   reaction(blob_x, blob_w) {=
     if (!blob_x->is_present) return;
     self->blobX = blob_x->value;
@@ -449,17 +341,14 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     self->ghostClose = ghost_close->value;
   =}
 
-  // [Ghost] Same as Motion_control_line's pow_default reaction.
+  // Motion_control_line's pow_default reaction.
   reaction(pow_default) {=
     self->last_pow_default_inp = pow_default->value;
   =}
 
-  // ==========================================================================
-  // CALIBRATE (initial mode)                                           [Ghost]
+  // CALIBRATE (initial mode)                                            
   // Motors off for 5 s while the robot is rolled over the line and the floor.
   //   -> DRIVE after 5 s
-  // Same as Motion_control_line's CALIBRATE; srand is [New].
-  // ==========================================================================
   initial mode CALIBRATE {
     reset state count: int = 0
     timer seconds(0, 1 s)  // Timer used to display seconds.
@@ -490,11 +379,9 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     =}
   }
 
-  // ==========================================================================
-  // STOP                                                               [Ghost]
+  // STOP                                                                
   // Motors off until `stop` is false.  -> DRIVE when stop = false
-  // Nothing is connected to `stop`, so the robot never enters this mode.
-  // ==========================================================================
+  // This mode was intented to stop the game after it's done/to pause it, but we did not implemeent this
   mode STOP {
     reaction(reset) -> motor.left_power, motor.right_power {=
       SET_MOTORS(0, 0);
@@ -506,18 +393,14 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     =}
   }
 
-  // ==========================================================================
-  // DRIVE                                                   [Ghost] (adapted)
-  // PD line following at the power CameraPolicy sends (0.07 to 0.10), using
-  // the averages of the last 10 sensor readings.
+  // DRIVE 
+  // PD line following
   //   -> TURN          other ghost close (UWB) and no U-turn in the last 5 s
   //   -> INTERSECTION  left or right path seen, or the line ahead ends
-  //   -> STOP          stop = true (never happens)
-  // ==========================================================================
-  // ---------------- line following ----------------
+  //   -> STOP          stop = true
   mode DRIVE {
     // On entry: clear the sensor averages and start straight.  [New] the reset of
-    // the averages; [Ghost] the straight start.
+    // the averages;   the straight start.
     reaction(reset) -> motor.left_power, motor.right_power, disp.line0 {=
       line_arr_reset_all();   // forget readings taken during the turn
       self->err_prev = 0.0f;
@@ -525,19 +408,19 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
       lf_set(disp.line0, "DRIVE");
     =}
 
-    // DRIVE -> STOP  [Ghost]
+    // DRIVE -> STOP   
     reaction(stop) -> reset(STOP) {=
       if (stop->value) {
         lf_set_mode(STOP);
       }
     =}
 
-    // Every 20 ms: check for a U-turn, then an intersection, otherwise follow the line.
+    // Check for a U-turn, then an intersection, otherwise follow the line.
     reaction(line.reflect) -> motor.left_power, motor.right_power, reset(INTERSECTION), reset(TURN), paths, disp.line0 {=
       updatePaths(line.reflect->value, paths);
       instant_t now = lf_time_logical();
 
-      // DRIVE -> TURN  [Ghost] (adapted) Motion_Control_Ghost.lf's U-turn: when the
+      // DRIVE -> TURN    (adapted) Motion_Control_Ghost.lf's U-turn: when the
       // other ghost is close, turn left one line (TURN_LEFT_ONELINE), then hold for 5 s.
       // UWB: the other ghost is close -> U-turn (turn left 1 line = the way we came)
       if (self->ghostClose && now >= self->uturnHoldUntil) {
@@ -550,7 +433,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
         return;
       }
 
-      // DRIVE -> INTERSECTION  [New] remember which side paths were seen on the way in.
+      // DRIVE -> INTERSECTION  remember which side paths were seen on the way in.
       if (intersection_seen(self->smoothenedLines)) {
         self->seenLeft = is_left_black(self->smoothenedLines);
         self->seenRight = is_right_black(self->smoothenedLines);
@@ -558,23 +441,15 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
         return;
       }
 
-      // Stay in DRIVE  [Ghost] PD line following, as in Motion_control_line's DRIVE.
+      // Stay in DRIVE    PD line following from Motion_control_line's DRIVE
       float correction = compute_pd(self->smoothenedLines);
       SET_MOTORS(self->last_pow_default_inp + correction, self->last_pow_default_inp - correction);
     =}
   }
 
-  // ==========================================================================
-  // INTERSECTION                                            [Ghost] (adapted)
+  // INTERSECTION
   // Drive straight across the crossing so the wheels end up over it, noting
   // any left or right path the outer sensors pass over.
-  //   -> SCAN  both outer sensors < 160 (past the crossing), or 0.8 s
-  //            / front = center sensor on a line
-  // The "outer sensors < 160" test is Motion_control_line's; the path notes,
-  // front check and 0.8 s limit are [New]. Unlike Motion_control_line, it no
-  // longer needs prevState: after a turn the robot goes through LEAVE instead.
-  // ==========================================================================
-  // ---------------- drive forward over the crossing, noting which paths exist ----------------
   mode INTERSECTION {
     reaction(reset) -> motor.left_power, motor.right_power, disp.line0 {=
       self->modeStart = lf_time_logical();
@@ -602,8 +477,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     =}
   }
 
-  // ==========================================================================
-  // SCAN                                          [BlobLineFollow] + [New]
+  // SCAN
   // Spin left through all N paths, counting lines (one full turn), while
   // keeping the camera reading where Pacman was closest to the image center.
   // Then choose a path.
@@ -611,10 +485,6 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   //             / turn the shorter way to it
   //   -> LEAVE  N lines counted, already on the chosen path
   //   -> TURN   10 s without counting N lines / turn left 1 line
-  // The scan idea and camera handling are from BlobLineFollow.lf, which used
-  // the gyro; counting lines and timing the camera reading replace the gyro [New].
-  // ==========================================================================
-  // ---------------- turn left through every path, watching for Pacman ----------------
   mode SCAN {
     // On entry: list the paths, reset the line count and camera reading, start spinning left.
     reaction(reset) -> motor.left_power, motor.right_power, disp.line0, disp.line2 {=
@@ -637,8 +507,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     reaction(line.reflect) -> motor.left_power, motor.right_power, reset(TURN), reset(LEAVE), disp.line0, disp.line2 {=
       instant_t now = lf_time_logical();
 
-      // [BlobLineFollow] Keep the camera reading closest to the image center.
-      // Pacman: keep the reading taken closest to the image center (most accurate angle)
+      // Keep the camera reading closest to the image center (most accurate angle)
       if (self->blobNew) {
         self->blobNew = false;
         float off_px = self->blobX - CAM_CENTER_X;
@@ -650,7 +519,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
         }
       }
 
-      // [New] Count lines and record when each one was crossed.
+      // Count lines and record when each one was crossed.
       if (count_line(line.reflect->value[2])) {
         path_time[n_crossed++] = now;
       }
@@ -673,25 +542,21 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
         return;
       }
 
-      // [BlobLineFollow] (adapted) Pacman's direction = how far the robot had turned
+      // Pacman's direction = how far the robot had turned
       // when the reading was taken, plus where Pacman was in the image. The amount
-      // turned comes from angle_at [New] instead of the gyro.
-      // Where was Pacman? (degrees turned left from the starting direction)
+      // turned comes from angle_at
       float blob_ang = 0.0f;
       if (self->blobFound) {
-        // left of center in the image = further left (more counter-clockwise)
         float off_deg = CAM_X_SIGN * (CAM_CENTER_X - self->blobBestX) * CAM_DEG_PER_PX;
         blob_ang = angle_at(self->blobBestTime, self->modeStart) + off_deg - CAM_LAG_DEG;
       }
       int j = choose_path(self->blobFound, blob_ang);
 
-      // [New] Lines to count from the current line to the chosen one, each way.
-      // We are on the last path counted (index n_paths - 1). Lines to the chosen one:
       int left_lines = (j + 1) % n_paths;     // keep turning left
       int right_lines = n_paths - 1 - j;      // turn back right
       if (j == n_paths - 1) left_lines = right_lines = 0;
 
-      // [BlobLineFollow] (adapted) Report the result on USB and the display.
+      // Report the result on USB and the display
       printf("scan: paths");
       for (int i = 0; i < n_paths; i++) printf(" %c", path_name[i]);
       if (self->blobFound) printf("; Pacman at %d deg", (int)blob_ang);
@@ -714,15 +579,12 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     =}
   }
 
-  // ==========================================================================
-  // TURN                                                    [Ghost] (adapted)
+  // TURN
   // Spin left or right until `turnLines` lines are counted (Motion_control_line's
   // line-counting TURN, spin direction as its +/- turn command).
   //   -> LEAVE  lines counted, or 6 s timeout [New] / motors off
   // Entered from SCAN (turn to the chosen path, or after a timeout) and from
   // DRIVE (U-turn).
-  // ==========================================================================
-  // ---------------- turn left or right by counting lines ----------------
   mode TURN {
     reaction(reset) -> motor.left_power, motor.right_power {=
       reset_count();
@@ -742,15 +604,10 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     =}
   }
 
-  // ==========================================================================
-  // LEAVE                                                   [Ghost] (adapted)
+  // LEAVE
   // Drive straight until both outer sensors are off the crossing, then follow
   // the line again. This is what Motion_control_line's INTERSECTION did after a
-  // turn (prevState == 1); here it is its own mode. The 0.8 s limit is [New].
-  //   -> DRIVE  both outer sensors < 160, or 0.8 s
-  // ==========================================================================
-  // ---------------- drive straight off the crossing, then follow the line ----------------
-  // (like INTERSECTION after a turn in Motion_control_line)
+  // turn (prevState == 1)
   mode LEAVE {
     reaction(reset) -> motor.left_power, motor.right_power, disp.line0 {=
       self->modeStart = lf_time_logical();
@@ -770,18 +627,12 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
 }
 
 /**
- * Runs alongside the FSM; it has no modes.                 [Ghost] (adapted)
- * Same role as CameraPolicy in Motion_Control_Ghost.lf, minus the turn decisions
- * (the scan makes those now): passes Pacman's position to the motion control,
+ * Passes Pacman's position to the motion control,
  * slows down as the other ghost gets close, and flags when it is close enough
  * for a U-turn.
- *   - camera reading arrives  -> pass x and weight to Motion_control_scan
- *   - every 100 ms            -> send the driving power and the ghost_close flag
- *   - UWB reading arrives     -> store the distance
  */
 reactor CameraPolicy(p_line: time = 20 ms) {
-  // [Ghost] Same constants as Motion_Control_Ghost.lf's CameraPolicy;
-  // X_DISPLAY_PERIOD is [New].
+  //   Same constants as Motion_Control_Ghost.lf's CameraPolicy;
   preamble {=
     #include <math.h>
 
@@ -800,16 +651,16 @@ reactor CameraPolicy(p_line: time = 20 ms) {
     #define X_DISPLAY_PERIOD MSEC(250)
   =}
 
-  // [Ghost] The FSM reactor and the display.
+  //   The FSM reactor and the display.
   motion_control = new Motion_control_scan(p_line = p_line)
   disp = new Display()
 
-  // [Ghost] x and dist inputs; weight is [New].
+  //   x and dist inputs; weight is [New].
   input x: float
   input weight: int
   input dist: float  // UWB distance to the other ghost (cm)
 
-  // [Ghost] UWB distance state and the 100 ms check timer.
+  //   UWB distance state and the 100 ms check timer.
   state last_dist: float = 0
   state last_dist_time: time = 0
   state last_x_display: time = 0
@@ -817,10 +668,9 @@ reactor CameraPolicy(p_line: time = 20 ms) {
 
   state driving: bool = false  // false during calibration, which uses line3 for its countdown
 
-  // [Ghost] (adapted) Motion_Control_Ghost.lf's reaction(x): it stored x for its turn
-  // decisions and showed it on the display; now x and weight are passed on to the FSM.
+  // x and weight are passed on to the FSM
   // Must come before the reaction to motion_control.paths (otherwise LF sees a
-  // causality loop: paths -> this reactor -> motion_control -> paths).
+  // causality loop: paths -> this reactor -> motion_control -> paths)
   reaction(x, weight) -> motion_control.blob_x, motion_control.blob_w, disp.line1 {=
     if (!x->is_present) return;
     int w = weight->is_present ? weight->value : 0;
@@ -836,9 +686,9 @@ reactor CameraPolicy(p_line: time = 20 ms) {
     }
   =}
 
-  // [Ghost] Every 100 ms: driving power from the UWB distance (0.10 when far, down
+  // Every 100 ms: driving power from the UWB distance (0.10 when far, down
   // to 0.07 at 30 cm or when readings are old), same formula as Motion_Control_Ghost.lf.
-  // The ghost_close flag (fresh reading <= 30 cm) is [Ghost]'s U-turn condition,
+  // The ghost_close flag (fresh reading <= 30 cm) is  's U-turn condition,
   // now sent to the FSM, which does the U-turn in DRIVE.
   reaction(t_dist_check) -> motion_control.pow_default, motion_control.ghost_close, disp.line3 {=
     instant_t now = lf_time_logical();
@@ -867,21 +717,19 @@ reactor CameraPolicy(p_line: time = 20 ms) {
     }
   =}
 
-  // [Ghost] Unchanged.
   // paths are only sent once calibration is done and the robot is driving
   reaction(motion_control.paths) {=
     self->driving = true;
   =}
 
-  // [Ghost] Unchanged: store the latest UWB distance.
+  // store the latest UWB distance.
   reaction(dist) {=
     self->last_dist = dist->value;
     self->last_dist_time = lf_time_logical();
   =}
 }
 
-// [Ghost] Same wiring as Motion_Control_Ghost.lf, plus camera.weight [New].
-// UART splits the ESP32's lines into camera ("CAM:") and UWB ("UWB:") messages.
+// fits everything together!
 main reactor {
   camera = new Camera()
   uart = new UART()
