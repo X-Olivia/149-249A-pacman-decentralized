@@ -346,6 +346,18 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     self->last_pow_default_inp = pow_default->value;
   =}
 
+  // Run timer: once calibration is done, show the seconds since it finished on
+  // line 3 (same format as the calibration timer). Declared outside the modes so
+  // it keeps counting through DRIVE, INTERSECTION, SCAN, TURN and LEAVE.
+  state runStart: time = 0           // when calibration finished (0 = not yet)
+  timer run_clock(0, 1 s)
+  reaction(run_clock) -> disp.line3 {=
+    if (self->runStart == 0) return;   // still calibrating; CALIBRATE shows its own timer
+    static char buf[17];
+    snprintf(buf, 17, "time:%8d s", (int)((lf_time_logical() - self->runStart) / SEC(1)));
+    lf_set(disp.line3, buf);
+  =}
+
   // CALIBRATE (initial mode)                                            
   // Motors off for 5 s while the robot is rolled over the line and the floor.
   //   -> DRIVE after 5 s
@@ -372,7 +384,8 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
       lf_set(disp.line0, "CALIBRATION DONE!");
       lf_set(disp.line1, "");
       lf_set(disp.line2, "");
-      lf_set(disp.line3, "");
+      lf_set(disp.line3, "time:       0 s");   // run timer starts at 0
+      self->runStart = lf_time_logical();
       lf_set(line.calibrate, false);
       srand(time_us_32());   // different random choices on every run
       lf_set_mode(DRIVE);
@@ -401,11 +414,10 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   mode DRIVE {
     // On entry: clear the sensor averages and start straight.  [New] the reset of
     // the averages;   the straight start.
-    reaction(reset) -> motor.left_power, motor.right_power, disp.line0 {=
+    reaction(reset) -> motor.left_power, motor.right_power {=
       line_arr_reset_all();   // forget readings taken during the turn
       self->err_prev = 0.0f;
       SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
-      lf_set(disp.line0, "DRIVE");
     =}
 
     // DRIVE -> STOP   
@@ -416,7 +428,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     =}
 
     // Check for a U-turn, then an intersection, otherwise follow the line.
-    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(INTERSECTION), reset(TURN), paths, disp.line0 {=
+    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(INTERSECTION), reset(TURN), paths {=
       updatePaths(line.reflect->value, paths);
       instant_t now = lf_time_logical();
 
@@ -427,8 +439,6 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
         self->uturnHoldUntil = now + UTURN_HOLD;
         self->turnLines = 1;
         self->turnLeft = true;
-        lf_set(disp.line0, "U-TURN");
-        printf("U-turn: other ghost close\n");
         lf_set_mode(TURN);
         return;
       }
@@ -451,11 +461,10 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   // Drive straight across the crossing so the wheels end up over it, noting
   // any left or right path the outer sensors pass over.
   mode INTERSECTION {
-    reaction(reset) -> motor.left_power, motor.right_power, disp.line0 {=
+    reaction(reset) -> motor.left_power, motor.right_power {=
       self->modeStart = lf_time_logical();
       self->lastFront = false;
       SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
-      lf_set(disp.line0, "INTERSECTION");
     =}
 
     reaction(line.reflect) -> reset(SCAN) {=
@@ -487,7 +496,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   //   -> TURN   10 s without counting N lines / turn left 1 line
   mode SCAN {
     // On entry: list the paths, reset the line count and camera reading, start spinning left.
-    reaction(reset) -> motor.left_power, motor.right_power, disp.line0, disp.line2 {=
+    reaction(reset) -> motor.left_power, motor.right_power {=
       build_paths(self->seenLeft, self->seenRight, self->frontNow);
       reset_count();
       self->modeStart = lf_time_logical();
@@ -496,15 +505,9 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
       self->blobNew = false;    // only use camera readings taken during the scan
 
       SET_MOTORS(-TURN_POWER, TURN_POWER);   // turn left, like a positive turn command
-
-      static char l2[17];
-      snprintf(l2, 17, "paths:%d %c%c%c%c", n_paths,
-               self->seenLeft ? 'L' : '-', 'B', self->seenRight ? 'R' : '-', self->frontNow ? 'F' : '-');
-      lf_set(disp.line0, "SCANNING");
-      lf_set(disp.line2, l2);
     =}
 
-    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(TURN), reset(LEAVE), disp.line0, disp.line2 {=
+    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(TURN), reset(LEAVE) {=
       instant_t now = lf_time_logical();
 
       // Keep the camera reading closest to the image center (most accurate angle)
@@ -534,8 +537,6 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
       if (!done) {
         // Counted fewer lines than paths: the path count was probably wrong.
         // Turn onto the next line and carry on from there.
-        printf("scan timeout: crossed %d of %d lines\n", n_crossed, n_paths);
-        lf_set(disp.line0, "SCAN TIMEOUT");
         self->turnLines = 1;
         self->turnLeft = true;
         lf_set_mode(TURN);
@@ -555,18 +556,6 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
       int left_lines = (j + 1) % n_paths;     // keep turning left
       int right_lines = n_paths - 1 - j;      // turn back right
       if (j == n_paths - 1) left_lines = right_lines = 0;
-
-      // Report the result on USB and the display
-      printf("scan: paths");
-      for (int i = 0; i < n_paths; i++) printf(" %c", path_name[i]);
-      if (self->blobFound) printf("; Pacman at %d deg", (int)blob_ang);
-      else                 printf("; no Pacman");
-      printf("; going %c\n", path_name[j]);
-
-      static char l2[17];
-      snprintf(l2, 17, "go:%c %s n%d", path_name[j], self->blobFound ? "PAC" : "rnd", n_paths);
-      lf_set(disp.line2, l2);
-      lf_set(disp.line0, "SCAN DONE");
 
       // SCAN -> LEAVE (already on the chosen path) or SCAN -> TURN (the shorter way)
       if (left_lines == 0 && right_lines == 0) {
@@ -609,10 +598,9 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   // the line again. This is what Motion_control_line's INTERSECTION did after a
   // turn (prevState == 1)
   mode LEAVE {
-    reaction(reset) -> motor.left_power, motor.right_power, disp.line0 {=
+    reaction(reset) -> motor.left_power, motor.right_power {=
       self->modeStart = lf_time_logical();
       SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
-      lf_set(disp.line0, "LEAVING");
     =}
 
     // LEAVE -> DRIVE
@@ -646,14 +634,10 @@ reactor CameraPolicy(p_line: time = 20 ms) {
 
     // A U-turn needs a reading at most this old
     #define UTURN_MAX_DIST_AGE SEC(1)
-
-    // Redraw the x readout at most this often (redrawing the screen is slow)
-    #define X_DISPLAY_PERIOD MSEC(250)
   =}
 
-  //   The FSM reactor and the display.
+  //   The FSM reactor.
   motion_control = new Motion_control_scan(p_line = p_line)
-  disp = new Display()
 
   //   x and dist inputs; weight is [New].
   input x: float
@@ -663,34 +647,25 @@ reactor CameraPolicy(p_line: time = 20 ms) {
   //   UWB distance state and the 100 ms check timer.
   state last_dist: float = 0
   state last_dist_time: time = 0
-  state last_x_display: time = 0
   timer t_dist_check(0, 100 ms)
 
-  state driving: bool = false  // false during calibration, which uses line3 for its countdown
+  state driving: bool = false  // false until calibration is done
 
   // x and weight are passed on to the FSM
   // Must come before the reaction to motion_control.paths (otherwise LF sees a
   // causality loop: paths -> this reactor -> motion_control -> paths)
-  reaction(x, weight) -> motion_control.blob_x, motion_control.blob_w, disp.line1 {=
+  reaction(x, weight) -> motion_control.blob_x, motion_control.blob_w {=
     if (!x->is_present) return;
     int w = weight->is_present ? weight->value : 0;
     lf_set(motion_control.blob_x, x->value);
     lf_set(motion_control.blob_w, w);
-
-    instant_t now = lf_time_logical();
-    if (now - self->last_x_display >= X_DISPLAY_PERIOD) {
-      self->last_x_display = now;
-      static char buf_x[17];
-      snprintf(buf_x, 17, "x:%5.1f w:%4d", x->value, w);
-      lf_set(disp.line1, buf_x);
-    }
   =}
 
   // Every 100 ms: driving power from the UWB distance (0.10 when far, down
   // to 0.07 at 30 cm or when readings are old), same formula as Motion_Control_Ghost.lf.
   // The ghost_close flag (fresh reading <= 30 cm) is  's U-turn condition,
   // now sent to the FSM, which does the U-turn in DRIVE.
-  reaction(t_dist_check) -> motion_control.pow_default, motion_control.ghost_close, disp.line3 {=
+  reaction(t_dist_check) -> motion_control.pow_default, motion_control.ghost_close {=
     instant_t now = lf_time_logical();
     float time_wout_msmt = (now - self->last_dist_time) / 1e9f;  // LF time is in ns
 
@@ -705,14 +680,6 @@ reactor CameraPolicy(p_line: time = 20 ms) {
     lf_set(motion_control.ghost_close, dist_fresh && self->last_dist <= MIN_THRESH_DIST_CM);
 
     if (self->driving) {
-      static char buf_dist[17];
-      if (now - self->last_dist_time < SEC(5)) {
-        snprintf(buf_dist, 17, "d: %.1f cm", self->last_dist);
-        lf_set(disp.line3, buf_dist);
-      } else {
-        lf_set(disp.line3, "d: ---");
-      }
-
       lf_set(motion_control.pow_default, power);
     }
   =}
