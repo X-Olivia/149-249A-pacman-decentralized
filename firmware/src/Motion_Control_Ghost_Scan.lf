@@ -638,6 +638,7 @@ reactor CameraPolicy(p_line: time = 20 ms) {
 
   //   The FSM reactor.
   motion_control = new Motion_control_scan(p_line = p_line)
+  disp = new Display()
 
   //   x and dist inputs; weight is [New].
   input x: float
@@ -654,8 +655,15 @@ reactor CameraPolicy(p_line: time = 20 ms) {
   // x and weight are passed on to the FSM
   // Must come before the reaction to motion_control.paths (otherwise LF sees a
   // causality loop: paths -> this reactor -> motion_control -> paths)
-  reaction(x, weight) -> motion_control.blob_x, motion_control.blob_w {=
+  reaction(x, weight) -> motion_control.blob_x, motion_control.blob_w, disp.line1 {=
     if (!x->is_present) return;
+
+    if (self->driving) {
+      static char buf_x[17];
+      snprintf(buf_x, 17, "x: %.2f", x->value);
+      lf_set(disp.line1, buf_x);
+    }
+
     int w = weight->is_present ? weight->value : 0;
     lf_set(motion_control.blob_x, x->value);
     lf_set(motion_control.blob_w, w);
@@ -665,7 +673,7 @@ reactor CameraPolicy(p_line: time = 20 ms) {
   // to 0.07 at 30 cm or when readings are old), same formula as Motion_Control_Ghost.lf.
   // The ghost_close flag (fresh reading <= 30 cm) is  's U-turn condition,
   // now sent to the FSM, which does the U-turn in DRIVE.
-  reaction(t_dist_check) -> motion_control.pow_default, motion_control.ghost_close {=
+  reaction(t_dist_check) -> motion_control.pow_default, motion_control.ghost_close, disp.line2 {=
     instant_t now = lf_time_logical();
     float time_wout_msmt = (now - self->last_dist_time) / 1e9f;  // LF time is in ns
 
@@ -680,6 +688,13 @@ reactor CameraPolicy(p_line: time = 20 ms) {
     lf_set(motion_control.ghost_close, dist_fresh && self->last_dist <= MIN_THRESH_DIST_CM);
 
     if (self->driving) {
+      static char buf_dist[17];
+      if (lf_time_logical() - self->last_dist_time < SEC(5)) {
+        snprintf(buf_dist, 17, "d: %.1f cm", self->last_dist);
+        lf_set(disp.line2, buf_dist);
+      } else {
+        lf_set(disp.line2, "d: ---");
+      }
       lf_set(motion_control.pow_default, power);
     }
   =}
