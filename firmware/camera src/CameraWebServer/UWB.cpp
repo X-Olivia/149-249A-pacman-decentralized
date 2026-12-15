@@ -8,8 +8,18 @@ blocking exchange with timeouts instead of a state machine stepped by loop().
 #include <Arduino.h>
 #include <SPI.h>
 #include "UWB.h"
+#include "RobotOut.h"
+
+#if UWB_ROLE == UWB_ROLE_ANCHOR
+#error "UWB anchor role is not implemented yet"
+#endif
 
 namespace {
+
+#define UWB_PERIOD_MS 50         // time between ranging exchanges (tag)
+#define UWB_TASK_STACK 4096
+#define UWB_TASK_CORE 1
+#define UWB_TASK_PRIORITY 1      // same as loop()
 
 // Ranging configuration
 #define TX_ANTENNA_DELAY 16350
@@ -623,6 +633,7 @@ int waitForFrame(uint32_t timeout_ms, uint32_t &elapsed_us)
             clearSystemStatus();
             return status;
         }
+        vTaskDelay(1); // let loop() run while waiting
     }
     elapsed_us = micros() - start;
     return 0;
@@ -754,15 +765,30 @@ bool uwb_setup()
     return true;
 }
 
-bool uwb_range(float &raw_cm, float &filtered_cm)
+static void tagTask(void *)
+{
+    TickType_t last_wake = xTaskGetTickCount();
+    for (;;)
+    {
+        float raw_cm = 0, cm = 0;
+        stats.attempts++;
+        if (rangeOnce(raw_cm, cm))
+        {
+            stats.ok++;
+            ROBOT_PRINTF("UWB:%.1f\n", cm);
+#if DEBUG_TO_SERIAL_MONITOR
+            ROBOT_PRINTF("  (raw %.1f cm)\n", raw_cm);
+#endif
+        }
+        printStatsIfDue();
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(UWB_PERIOD_MS));
+    }
+}
+
+void uwb_start_task()
 {
     if (!uwb_ready)
-        return false;
-
-    stats.attempts++;
-    bool ok = rangeOnce(raw_cm, filtered_cm);
-    if (ok)
-        stats.ok++;
-    printStatsIfDue();
-    return ok;
+        return;
+    xTaskCreatePinnedToCore(tagTask, "uwb", UWB_TASK_STACK, NULL,
+                            UWB_TASK_PRIORITY, NULL, UWB_TASK_CORE);
 }
