@@ -111,7 +111,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     }
 
     // ---------------- turning / scan ----------------
-    #define TURN_POWER       DEFAULT_POWER  // same spin power as Motion_control_line's TURN
+    #define TURN_POWER       0.08f          // spin power for scans and turns (was 0.1); slower so lines aren't missed
     #define INTERSECTION_MAX MSEC(800)      // never drive forward longer than this before scanning
     #define SCAN_TIMEOUT     SEC(10)
     #define TURN_TIMEOUT     SEC(6)
