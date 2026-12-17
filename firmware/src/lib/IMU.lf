@@ -21,6 +21,7 @@ target C {
 preamble {=
   #include <pico/stdlib.h>
   #include <imu.h>
+  #include <math.h>
 =}
 
 /** Base class for IMU reactors. */
@@ -89,10 +90,11 @@ reactor Gyro extends IMUBase {
  */
 reactor TrapezoidalIntegrator {
   input in: float
+  input rst: bool
   output out: float
-  reset state s: float = 0
-  reset state prev_in: float = 0
-  reset state prev_time: instant_t = 0
+  state s: float = 0
+  state prev_in: float = 0
+  state prev_time: instant_t = 0
 
   reaction(in) -> out {=
     instant_t now = lf_time_logical();
@@ -100,9 +102,16 @@ reactor TrapezoidalIntegrator {
       float interval = ((now - self->prev_time) * 1e-9);
       self->s += (in->value + self->prev_in) * interval / 2;
     }
+    self->s = fmodf(fmodf(self->s, 360.0) + 360.0, 360.0);
     lf_set(out, self->s);
     self->prev_in = in->value;
     self->prev_time = now;
+  =}
+
+  reaction(rst) {=
+    self->s = 0;
+    self->prev_in = 0 ;
+    self-> prev_time = 0;
   =}
 }
 
@@ -116,6 +125,7 @@ reactor TrapezoidalIntegrator {
  */
 reactor GyroAngle {
   input trigger: bool
+  input rst: bool
 
   output x: float
   output y: float
@@ -129,4 +139,6 @@ reactor GyroAngle {
   trigger -> g.trigger
   g.x, g.y, g.z -> integrator1.in, integrator2.in, integrator3.in
   integrator1.out, integrator2.out, integrator3.out -> x, y, z
+
+  rst -> integrator3.rst
 }

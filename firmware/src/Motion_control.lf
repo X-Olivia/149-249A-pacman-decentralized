@@ -11,6 +11,7 @@ import Motors from "lib/Motors.lf"
 import Line from "lib/Line.lf"
 import Bluetooth from "lib/Bluetooth.lf"
 import UART from "lib/UART.lf"
+import GyroAngle from "lib/IMU.lf"
 
 preamble{=
   #include <stdint.h>
@@ -283,8 +284,9 @@ reactor Motion_control_line (p_line: time = 20ms) {
     reset state num_turn: int = 0
     reset state cmd_accepted: bool = false;
        
-    reaction(reset, turn) -> clear, motor.left_power, motor.right_power, reset(INTERSECTION){=      if (!self->cmd_accepted){
-      self->prevState = 1;
+    reaction(reset, turn) -> clear, motor.left_power, motor.right_power, reset(INTERSECTION){=      
+      if (!self->cmd_accepted){
+        self->prevState = 1;
         if (self->last_cmd == 0) {
           if (self->availablePaths[0] == 1) {
             lf_set_mode(INTERSECTION);
@@ -308,7 +310,7 @@ reactor Motion_control_line (p_line: time = 20ms) {
         } else if (self->turn_count_white <= self->turn_count_black && line.reflect->value[2] < THRESHOLD_BLACK - 20) {
           self->turn_count_white++;
         }
-        if (self->num_turn == self->turn_count_black) {
+        if (self->num_turn <= self->turn_count_black) {
           lf_set_mode(INTERSECTION);
           self->last_cmd = 0;
           line_arr_reset_all();
@@ -363,12 +365,152 @@ reactor Relative_motion_line (p_line: time= 20ms) {
 
 }
 
+reactor Absolute_count_motion_line (p_line: time= 20ms) {
+  input cmd: char
+  state last_cmd: char = ' '
+  state offset: int = 0
+  logical action delay_turn: int
+
+  motion_control = new Motion_control_line(p_line = p_line);
+  reaction (cmd) {=
+    self->last_cmd = cmd->value;
+  =}
+
+  reaction (delay_turn) -> motion_control.turn {=
+    lf_set(motion_control.turn, delay_turn->value);
+  =}
+  method pos_mod4(value: int): int {=
+    return ((value % 4) + 4) % 4;
+  =}
+  // need to schedule bc of cyclic reaction
+  reaction (motion_control.paths, cmd) -> delay_turn {=
+    int turns[] = {0, 1, motion_control.paths->value[1] + motion_control.paths->value[2], -1};
+    printf("%d, %d, %d, %d\n", pos_mod4(self->offset), pos_mod4(self->offset + 1), pos_mod4(self->offset + 2), pos_mod4(self->offset - 1));
+    int id = 0;
+    switch(self->last_cmd) {
+      case 'w':
+        id = pos_mod4(self->offset);
+        if (id && motion_control.paths->value[id]){
+          lf_schedule_int(delay_turn, 0, turns[id]);
+          self->last_cmd = ' ';
+          self->offset = 0;
+        }
+        break;
+      case 'a':
+        id = pos_mod4(self->offset + 1);
+        if (id && motion_control.paths->value[id]){
+          lf_schedule_int(delay_turn, 0, turns[id]);
+          self->last_cmd = ' ';
+          self->offset = -1;
+        }
+        break;
+      case 's':
+        id = pos_mod4(self->offset + 2);
+        if (id && motion_control.paths->value[id]){
+          lf_schedule_int(delay_turn, 0, turns[id]);
+          self->last_cmd = ' ';
+          self->offset = -2;
+        }
+        break;
+      case 'd':
+        id = pos_mod4(self->offset - 1);
+        if (id && motion_control.paths->value[id]){
+          lf_schedule_int(delay_turn, 0, turns[id]);
+          self->last_cmd = ' ';
+          self->offset = 1;
+        }
+        break;
+      case 'r':
+        self->offset = 0;
+        break;
+      default:
+        break;
+    }    
+  =}
+}
+reactor Absolute_gyro_motion_line (p_line: time= 20ms, p_gyro: time= 20ms) {
+  input cmd: char
+  state last_cmd: char = ' '
+  state offset: int = 0
+  logical action delay_turn: int
+  gyro = new GyroAngle()
+  timer t_gyro(0, p_gyro)
+  
+  motion_control = new Motion_control_line(p_line = p_line);
+  reaction (cmd) {=
+    self->last_cmd = cmd->value;
+  =}
+
+  reaction(t_gyro) -> gyro.trigger {=
+    lf_set(gyro.trigger, true);
+  =}
+  reaction (delay_turn) -> motion_control.turn {=
+    lf_set(motion_control.turn, delay_turn->value);
+  =}
+  method pos_mod4(value: int): int {=
+    return ((value % 4) + 4) % 4;
+  =}
+  // need to schedule bc of cyclic reaction
+  reaction(gyro.z) {=
+    float angle = gyro.z->value;
+    if (angle > 45 && angle <= 135) {
+      self->offset = -1;
+    } else if (angle > 135 && angle <= 225) {
+      self->offset = -2;
+    } else if (angle > 225 && angle <= 315) {
+      self->offset = 1;
+    } else {
+      self->offset = 0;
+    }
+  =}
+  reaction (motion_control.paths, cmd) -> delay_turn, gyro.rst {=
+    int turns[] = {0, 1, motion_control.paths->value[1] + motion_control.paths->value[2], -1};
+    printf("%d, %d, %d, %d\n", pos_mod4(self->offset), pos_mod4(self->offset + 1), pos_mod4(self->offset + 2), pos_mod4(self->offset - 1));
+    int id = 0;
+    switch(self->last_cmd) {
+      case 'w':
+        id = pos_mod4(self->offset);
+        if (id && motion_control.paths->value[id]){
+          lf_schedule_int(delay_turn, 0, turns[id]);
+          self->last_cmd = ' ';
+        }
+        break;
+      case 'a':
+        id = pos_mod4(self->offset + 1);
+        if (id && motion_control.paths->value[id]){
+          lf_schedule_int(delay_turn, 0, turns[id]);
+          self->last_cmd = ' ';
+        }
+        break;
+      case 's':
+        id = pos_mod4(self->offset + 2);
+        if (id && motion_control.paths->value[id]){
+          lf_schedule_int(delay_turn, 0, turns[id]);
+          self->last_cmd = ' ';
+        }
+        break;
+      case 'd':
+        id = pos_mod4(self->offset - 1);
+        if (id && motion_control.paths->value[id]){
+          lf_schedule_int(delay_turn, 0, turns[id]);
+          self->last_cmd = ' ';
+        }
+        break;
+      case 'r':
+          lf_set(gyro.rst, true);
+        break;
+      default:
+        break;
+    }    
+  =}
+}
+
 main reactor {
   bt = new Bluetooth()
   uart = new UART()
 
   // pacman can then have a separate wrapper around that to convert relative wasd to fixed wasd
   uart.bt_out->bt.uart_data
-  motion_control = new Relative_motion_line()
+  motion_control = new Absolute_gyro_motion_line()
   bt.cmd -> motion_control.cmd
 }
