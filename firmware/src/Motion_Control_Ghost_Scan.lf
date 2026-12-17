@@ -14,6 +14,8 @@ import Line from "lib/Line.lf"
 import Camera from "lib/Camera.lf"
 import UART from "lib/UART.lf"
 import UWB from "lib/UWB.lf"
+import MotorsWithFeedback from "lib/MotorsWithFeedback.lf"
+import Encoders from "lib/Encoders.lf"
 
 //   Circular buffer type for averaging the last MAX_ENTRIES readings of each
 // line sensor (used by updatePaths), so one noisy reading doesn't trigger anything.
@@ -50,6 +52,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     #define MAX_POWER 0.20f
     #define DEFAULT_POWER 0.1f
 
+    #define CALIBRATION_POWER 0.1f
     #define THRESHOLD_BLACK 200
     // INTERSECTION's "past the crossing" test (value[0] < 160 && value[4] < 160).
     #define OUTER_CLEAR 160
@@ -60,7 +63,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
 
     #define K_P (0.04f/2.0f)
     #define K_D (K_P * 12)
-    #define SET_MOTORS(lp, rp) set_motors(motor.left_power, motor.right_power, (lp), (rp))
+    #define SET_MOTORS(lp, rp) set_motors(motors.left_speed, motors.right_speed, (lp), (rp))
 
     // Line-following helpers
     float _clamp(float v) {
@@ -186,9 +189,15 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   input stop: bool
   input pow_default: float
   output paths: bool[4]
-
+  timer encoder_t(0, 10ms)
+  motors = new MotorsWithFeedback()
+  encoders = new Encoders()
+  encoders.left-> motors.left
+  encoders.right-> motors.right
+  reaction(encoder_t)-> encoders.trigger{=
+    lf_set(encoders.trigger, true);
+  =}
   // Normal
-  motor = new Motors()
   line = new Line()
   disp = new Display()
 
@@ -274,7 +283,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   =}
 
   // Sets both motors
-  method set_motors(left_motor: _motors_left_power_t*, right_motor: _motors_right_power_t*, left_power: float, right_power: float) {=
+  method set_motors(left_motor: _motorswithfeedback_left_speed_t*, right_motor: _motorswithfeedback_right_speed_t*, left_power: float, right_power: float) {=
     int leftSign = (left_power > 0) - (left_power < 0);
     int rightSign = (right_power > 0) - (right_power < 0);
     self->leftPower = _clamp(fabs(left_power));
@@ -365,14 +374,13 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     reset state count: int = 0
     timer seconds(0, 1 s)  // Timer used to display seconds.
     timer end_calibration(5 s)
-    reaction(reset, startup) -> motor.left_power, motor.right_power, disp.line0, disp.line1, disp.line2 {=
-      lf_set(motor.left_power, 0);
-      lf_set(motor.right_power, 0);
+    reaction(reset, startup) -> motors.left_speed, motors.right_speed, disp.line0, disp.line1, disp.line2 {=
+      lf_set(motors.left_speed, CALIBRATION_POWER);
+      lf_set(motors.right_speed, -CALIBRATION_POWER);
       lf_set(disp.line0, "CALIBRATING");
       lf_set(disp.line1, "Roll robot over");
       lf_set(disp.line2, "light and dark.");
     =}
-
     reaction(seconds) -> disp.line3 {=
       static char buf[17];
       snprintf(buf, 17, "time:%8d s", self->count++);
@@ -396,7 +404,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   // Motors off until `stop` is false.  -> DRIVE when stop = false
   // This mode was intented to stop the game after it's done/to pause it, but we did not implemeent this
   mode STOP {
-    reaction(reset) -> motor.left_power, motor.right_power {=
+    reaction(reset) -> motors.left_speed, motors.right_speed {=
       SET_MOTORS(0, 0);
     =}
     reaction(stop) -> reset(DRIVE) {=
@@ -414,7 +422,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   mode DRIVE {
     // On entry: clear the sensor averages and start straight.  [New] the reset of
     // the averages;   the straight start.
-    reaction(reset) -> motor.left_power, motor.right_power {=
+    reaction(reset) -> motors.left_speed, motors.right_speed {=
       line_arr_reset_all();   // forget readings taken during the turn
       self->err_prev = 0.0f;
       SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
@@ -428,7 +436,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     =}
 
     // Check for a U-turn, then an intersection, otherwise follow the line.
-    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(INTERSECTION), reset(TURN), paths {=
+    reaction(line.reflect) -> motors.left_speed, motors.right_speed, reset(INTERSECTION), reset(TURN), paths {=
       updatePaths(line.reflect->value, paths);
       instant_t now = lf_time_logical();
 
@@ -461,7 +469,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   // Drive straight across the crossing so the wheels end up over it, noting
   // any left or right path the outer sensors pass over.
   mode INTERSECTION {
-    reaction(reset) -> motor.left_power, motor.right_power {=
+    reaction(reset) -> motors.left_speed, motors.right_speed {=
       self->modeStart = lf_time_logical();
       self->lastFront = false;
       SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
@@ -496,7 +504,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   //   -> TURN   10 s without counting N lines / turn left 1 line
   mode SCAN {
     // On entry: list the paths, reset the line count and camera reading, start spinning left.
-    reaction(reset) -> motor.left_power, motor.right_power {=
+    reaction(reset) -> motors.left_speed, motors.right_speed {=
       build_paths(self->seenLeft, self->seenRight, self->frontNow);
       reset_count();
       self->modeStart = lf_time_logical();
@@ -507,7 +515,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
       SET_MOTORS(-TURN_POWER, TURN_POWER);   // turn left, like a positive turn command
     =}
 
-    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(TURN), reset(LEAVE) {=
+    reaction(line.reflect) -> motors.left_speed, motors.right_speed, reset(TURN), reset(LEAVE) {=
       instant_t now = lf_time_logical();
 
       // Keep the camera reading closest to the image center (most accurate angle)
@@ -575,7 +583,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   // Entered from SCAN (turn to the chosen path, or after a timeout) and from
   // DRIVE (U-turn).
   mode TURN {
-    reaction(reset) -> motor.left_power, motor.right_power {=
+    reaction(reset) -> motors.left_speed, motors.right_speed {=
       reset_count();
       self->modeStart = lf_time_logical();
       if (self->turnLeft) SET_MOTORS(-TURN_POWER, TURN_POWER);
@@ -583,7 +591,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
     =}
 
     // TURN -> LEAVE
-    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(LEAVE) {=
+    reaction(line.reflect) -> motors.left_speed, motors.right_speed, reset(LEAVE) {=
       count_line(line.reflect->value[2]);
       bool timed_out = lf_time_logical() - self->modeStart > TURN_TIMEOUT;
       if (self->cntBlack >= self->turnLines || timed_out) {
@@ -598,7 +606,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
   // the line again. This is what Motion_control_line's INTERSECTION did after a
   // turn (prevState == 1)
   mode LEAVE {
-    reaction(reset) -> motor.left_power, motor.right_power {=
+    reaction(reset) -> motors.left_speed, motors.right_speed {=
       self->modeStart = lf_time_logical();
       SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
     =}
@@ -624,8 +632,8 @@ reactor CameraPolicy(p_line: time = 20 ms) {
   preamble {=
     #include <math.h>
 
-    #define POW_FULL 0.10f
-    #define POW_REDUCED 0.07f   // lowest power that reliably starts from rest
+    #define POW_FULL 0.15f
+    #define POW_REDUCED 0.1f   // lowest power that reliably starts from rest
 
     #define MAX_THRESH_AGE 5.0f
 
