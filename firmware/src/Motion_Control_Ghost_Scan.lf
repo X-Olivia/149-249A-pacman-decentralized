@@ -475,7 +475,7 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
       SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
     =}
 
-    reaction(line.reflect) -> reset(SCAN) {=
+    reaction(line.reflect) -> reset(SCAN), reset(TURN) {=
       uint16_t *v = line.reflect->value;
       if (is_left_black(v))  self->seenLeft = true;
       if (is_right_black(v)) self->seenRight = true;
@@ -486,7 +486,25 @@ reactor Motion_control_scan(p_line: time = 20 ms) {
       if (cleared || timed_out) {
         // front path = the center sensor is on a line now that we are past the crossing
         // (this reading or the one before, to ride out one noisy reading)
+
         self->frontNow = is_front_black(v) || self->lastFront;
+
+        // turn if only one choice
+        if (self->seenLeft + self->seenRight + self->frontNow == 1) {
+          if (self->seenLeft){
+            self->turnLeft = true;
+            self->turnLines = 1;
+            lf_set_mode(TURN);
+            return;
+          }
+          if (self->seenRight){
+            self->turnLeft = false;
+            self->turnLines = 1;
+            lf_set_mode(TURN);
+            return;
+          }
+        }
+        
         lf_set_mode(SCAN);
         return;
       }
