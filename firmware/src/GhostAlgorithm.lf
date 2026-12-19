@@ -1,0 +1,273 @@
+target C {
+  platform: { name: "rp2040", board: "pololu_3pi_2040_robot" },
+  single-threaded: true
+}
+
+import Display from "lib/Display.lf"
+import Motors from "lib/Motors.lf"
+import Line from "lib/Line.lf"
+import CameraUART from "lib/CameraUART.lf"
+import GyroAngle from <pololu-3pi-c>
+
+preamble {=
+  #include <stdio.h>
+  #include <stdint.h>
+  #include <stdbool.h>
+  #include <math.h>
+  #include <stdlib.h>
+
+  #define BLACK 200
+  #define BASE_POWER 0.10f
+  #define MAX_POWER 0.20f
+  #define KP 0.010f
+  #define KD (KP * 12.0f)
+  #define GYRO_TURN_POWER 0.085f
+  #define CAMERA_FX_PIXELS 200.0f
+  // Set to -1.0f if the on-board gyro reports the opposite yaw sign.
+  #define GYRO_SIGN 1.0f
+  #define PI_F 3.14159265358979323846f
+  #define RAD_TO_DEG (180.0f / PI_F)
+  #define DEG_TO_RAD (PI_F / 180.0f)
+
+  static float clamp_drive(float x) {
+    if (x > MAX_POWER) return MAX_POWER;
+    if (x < 0.025f) return 0.025f;
+    return x;
+  }
+  static float line_error(const uint16_t *v) {
+    const float w[5] = {-2.0f, -1.0f, 0.0f, 1.0f, 2.0f};
+    float n = 0.0f, d = 0.0f;
+    for (int i = 0; i < 5; ++i) { n += w[i] * v[i]; d += v[i]; }
+    return (d > 1.0f) ? n / d : 0.0f;
+  }
+  static float wrap360(float a) {
+    while (a < 0.0f) a += 360.0f;
+    while (a >= 360.0f) a -= 360.0f;
+    return a;
+  }
+  static float signed_angle_error(float target, float current) {
+    float e = wrap360(target) - wrap360(current);
+    while (e > 180.0f) e -= 360.0f;
+    while (e < -180.0f) e += 360.0f;
+    return e;
+  }
+=}
+
+reactor Robot {
+  motor = new Motors()
+  line = new Line()
+  disp = new Display()
+  camera = new CameraUART()
+  gyro = new GyroAngle()
+
+  timer line_tick(0, 20 ms)
+  timer gyro_tick(0, 20 ms)
+  timer calibration_done(10 s)
+  logical action approach_done
+  timer display_tick(0, 500 ms)
+
+  state gyro_angle: float = 0.0
+  state previous_error: float = 0.0
+  state left_power: float = 0.1
+  state right_power: float = 0.1
+  state junction_ticks: int = 0
+  state left_available: bool = false
+  state right_available: bool = false
+  state forward_available: bool = false
+  state scan_start: float = 0.0
+  state scan_last: float = 0.0
+  state scan_swept: float = 0.0
+  state desired_heading: float = 0.0
+  state target_seen: bool = false
+  state target_x: float = 120.0
+  state status: int = 0
+
+  reaction(startup) -> motor.left_power {= lf_set(motor.left_power, 0.0f); =}
+  reaction(startup) -> motor.right_power {= lf_set(motor.right_power, 0.0f); =}
+  reaction(line_tick) -> line.trigger {= lf_set(line.trigger, true); =}
+  reaction(gyro_tick) -> gyro.trigger {= lf_set(gyro.trigger, true); =}
+  reaction(gyro.z) {= self->gyro_angle = GYRO_SIGN * gyro.z->value; =}
+
+
+  reaction(display_tick) -> disp.line2, disp.line3 {=
+    static char a[17], b[17];
+    snprintf(a, sizeof(a), "State:%d", self->status);
+    snprintf(b, sizeof(b), "Gyro:%6.1f", self->gyro_angle);
+    lf_set(disp.line2, a);
+    lf_set(disp.line3, b);
+  =}
+
+  initial mode CALIBRATING {
+    reaction(startup) -> line.calibrate, disp.line0, disp.line1 {=
+      lf_set(line.calibrate, true);
+      lf_set(disp.line0, "CAMERA LINE BOT");
+      lf_set(disp.line1, "Calibrating IR");
+    =}
+    reaction(calibration_done) -> line.calibrate, disp.line1, FOLLOW {=
+      lf_set(line.calibrate, false);
+      lf_set(disp.line1, "Ready: follow line");
+      lf_set_mode(FOLLOW);
+    =}
+  }
+
+  mode FOLLOW {
+    reaction(line.reflect) -> motor.left_power, motor.right_power, APPROACH {=
+      const uint16_t *v = line.reflect->value;
+      bool any = (v[0] > BLACK || v[1] > BLACK || v[2] > BLACK || v[3] > BLACK || v[4] > BLACK);
+      bool center = v[1] > BLACK || v[2] > BLACK || v[3] > BLACK;
+      bool left = v[0] > BLACK && center;
+      bool right = v[4] > BLACK && center;
+      if (left || right) self->junction_ticks++;
+      else self->junction_ticks = 0;
+
+      // A junction is accepted only after several consecutive sensor frames.
+      if (self->junction_ticks >= 3) {
+        self->left_available = left;
+        self->right_available = right;
+        self->forward_available = center;
+        self->junction_ticks = 0;
+        self->scan_start = self->gyro_angle;
+        self->target_seen = false;
+        lf_set(motor.left_power, 0.0f);
+        lf_set(motor.right_power, 0.0f);
+        self->status = 1;
+        lf_set_mode(APPROACH);
+        return;
+      }
+
+      if (!any) {
+        // Briefly coast rather than applying an arbitrary reverse command.
+        lf_set(motor.left_power, 0.0f);
+        lf_set(motor.right_power, 0.0f);
+        return;
+      }
+      float e = line_error(v);
+      float correction = KP * e + KD * (e - self->previous_error);
+      self->previous_error = e;
+      self->left_power = clamp_drive(BASE_POWER + correction);
+      self->right_power = clamp_drive(BASE_POWER - correction);
+      lf_set(motor.left_power, self->left_power);
+      lf_set(motor.right_power, self->right_power);
+    =}
+  }
+
+  mode APPROACH {
+    reaction(reset) -> motor.left_power, motor.right_power, approach_done {=
+      lf_set(motor.left_power, 0.075f);
+      lf_set(motor.right_power, 0.075f);
+      lf_schedule(approach_done, MSEC(250));
+    =}
+    reaction(approach_done) -> motor.left_power, motor.right_power, SCAN {=
+      lf_set(motor.left_power, 0.0f);
+      lf_set(motor.right_power, 0.0f);
+      self->scan_start = self->gyro_angle;
+      self->scan_last = self->gyro_angle;
+      self->scan_swept = 0.0f;
+      self->status = 2;
+      lf_set_mode(SCAN);
+    =}
+  }
+
+  mode SCAN {
+    reaction(reset) -> motor.left_power, motor.right_power {=
+      // Positive/negative motor signs create an in-place clockwise search.
+      lf_set(motor.left_power, GYRO_TURN_POWER);
+      lf_set(motor.right_power, -GYRO_TURN_POWER);
+    =}
+    reaction(camera.x) -> motor.left_power, motor.right_power, ALIGN {=
+      if (camera.found->value && camera.weight->value >= 3 && !self->target_seen) {
+        self->target_seen = true;
+        self->target_x = camera.x->value;
+        // Existing project's bearing convention: positive bearing is left of center.
+        // Subtract it to convert to clockwise-positive robot heading, then add 90 deg.
+        float bearing_left = atanf((120.0f - camera.x->value) / CAMERA_FX_PIXELS) * RAD_TO_DEG;
+        self->desired_heading = wrap360(self->gyro_angle - bearing_left + 90.0f);
+        lf_set(motor.left_power, 0.0f);
+        lf_set(motor.right_power, 0.0f);
+        self->status = 3;
+        lf_set_mode(ALIGN);
+      }
+    =}
+    reaction(gyro.z) -> motor.left_power, motor.right_power, NO_BRANCH, ALIGN {=
+      float now = GYRO_SIGN * gyro.z->value;
+      float delta = now - self->scan_last;
+      while (delta > 180.0f) delta -= 360.0f;
+      while (delta < -180.0f) delta += 360.0f;
+      self->scan_swept += fabsf(delta);
+      self->scan_last = now;
+      if (self->scan_swept >= 360.0f) {
+        lf_set(motor.left_power, 0.0f);
+        lf_set(motor.right_power, 0.0f);
+        // Randomly choose only a branch observed by the outer line sensors.
+        int choices = (self->left_available ? 1 : 0) +
+                      (self->forward_available ? 1 : 0) +
+                      (self->right_available ? 1 : 0);
+        if (choices == 0) {
+          self->status = 5; // no outgoing branch was identified; stop safely
+          lf_set_mode(NO_BRANCH);
+          return;
+        }
+        int pick = rand() % choices;
+        if (self->left_available && pick-- == 0)
+          self->desired_heading = wrap360(self->scan_start + 270.0f);
+        else if (self->forward_available && pick-- == 0)
+          self->desired_heading = wrap360(self->scan_start);
+        else
+          self->desired_heading = wrap360(self->scan_start + 90.0f);
+        self->status = 4;
+        lf_set_mode(ALIGN);
+      }
+    =}
+  }
+
+  mode ALIGN {
+    reaction(reset) -> motor.left_power, motor.right_power {=
+      float e = signed_angle_error(self->desired_heading, GYRO_SIGN * gyro.z->value);
+      float p = (e >= 0.0f) ? GYRO_TURN_POWER : -GYRO_TURN_POWER;
+      lf_set(motor.left_power, p);
+      lf_set(motor.right_power, -p);
+    =}
+    reaction(gyro.z) -> motor.left_power, motor.right_power, ACQUIRE_LINE {=
+      float e = signed_angle_error(self->desired_heading, GYRO_SIGN * gyro.z->value);
+      if (fabsf(e) <= 4.0f) {
+        lf_set(motor.left_power, 0.0f);
+        lf_set(motor.right_power, 0.0f);
+        self->status = 6;
+        lf_set_mode(ACQUIRE_LINE);
+      } else {
+        float p = (e >= 0.0f) ? GYRO_TURN_POWER : -GYRO_TURN_POWER;
+        lf_set(motor.left_power, p);
+        lf_set(motor.right_power, -p);
+      }
+    =}
+  }
+
+  mode ACQUIRE_LINE {
+    reaction(line.reflect) -> motor.left_power, motor.right_power, FOLLOW {=
+      // Require a center sensor hit after alignment, then hand control back to PD.
+      const uint16_t *v = line.reflect->value;
+      if (v[2] > BLACK || (v[1] > BLACK && v[3] > BLACK)) {
+        lf_set(motor.left_power, 0.0f);
+        lf_set(motor.right_power, 0.0f);
+        self->previous_error = 0.0f;
+        self->status = 0;
+        lf_set_mode(FOLLOW);
+      } else {
+        lf_set(motor.left_power, 0.06f);
+        lf_set(motor.right_power, 0.06f);
+      }
+    =}
+  }
+
+  mode NO_BRANCH {
+    reaction(reset) -> motor.left_power, motor.right_power, disp.line1 {=
+      lf_set(motor.left_power, 0.0f);
+      lf_set(motor.right_power, 0.0f);
+      lf_set(disp.line1, "No branch found");
+    =}
+  }
+}
+
+main reactor {
+  robot = new Robot()
+}

@@ -1,0 +1,32 @@
+target C {
+  platform: {
+    name: "rp2040",
+    board: "pololu_3pi_2040_robot"
+  },
+  single-threaded: true
+}
+
+import MotorsWithFeedback from "lib/MotorsWithFeedback.lf"
+import Encoders from "lib/Encoders.lf"
+
+preamble {=
+  #include <stdio.h>
+  #include <pico/stdlib.h>
+  #include <hardware/gpio.h>
+=}
+
+main reactor {
+  timer encoder_t(0, 100ms)
+  motors = new MotorsWithFeedback()
+  encoders = new Encoders()
+  encoders.left-> motors.left
+  encoders.right-> motors.right
+  reaction(encoder_t)-> encoders.trigger{=
+    lf_set(encoders.trigger, true);
+  =}
+
+  reaction(startup) -> motors.left_speed, motors.right_speed{=
+    lf_set(motors.left_speed, .1);
+    lf_set(motors.right_speed, -.1);
+  =}
+}

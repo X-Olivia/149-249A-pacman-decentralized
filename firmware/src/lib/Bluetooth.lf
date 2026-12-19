@@ -1,0 +1,27 @@
+target C {
+  platform: {
+    name: "rp2040",
+    board: "pololu_3pi_2040_robot"
+  },
+  single-threaded: true
+}
+
+preamble {=
+  #include "hardware/uart.h"
+  #include "hardware/gpio.h"
+
+  #define NAME_MAXLEN 12
+  #define PIN_UART_TX 28
+  #define PIN_UART_RX 29
+  #define BAUD_RATE 9600
+=}
+reactor Bluetooth{
+  output cmd: char
+  input uart_data: string
+
+  reaction(uart_data) -> cmd {=
+    if (uart_data->value){
+      lf_set(cmd, uart_data->value[0]);
+    }
+  =}
+}

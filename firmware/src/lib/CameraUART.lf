@@ -1,0 +1,50 @@
+target C {
+  platform: { name: "rp2040", board: "pololu_3pi_2040_robot" },
+  single-threaded: true
+}
+preamble {=
+  #include <stdio.h>
+  #include <stdlib.h>
+  #include <string.h>
+  #include "hardware/uart.h"
+  #include "hardware/gpio.h"
+=}
+reactor CameraUART {
+  output x: float
+  output y: float
+  output weight: int
+  output found: bool
+  timer poll(0, 10 ms)
+  state rx: char[80]
+  state used: int = 0
+  reaction(startup) {=
+    gpio_set_function(28, GPIO_FUNC_UART); // Pololu GP28 UART0 TX -> camera RX GPIO3
+    gpio_set_function(29, GPIO_FUNC_UART); // Pololu GP29 UART0 RX <- camera TX GPIO1
+    uart_init(uart0, 9600);
+    uart_set_format(uart0, 8, 1, UART_PARITY_NONE);
+    uart_set_fifo_enabled(uart0, true);
+    self->used = 0;
+  =}
+  reaction(poll) -> x, y, weight, found {=
+    while (uart_is_readable(uart0)) {
+      char c = (char)uart_getc(uart0);
+      if (c == '\r') continue;
+      if (c == '\n') {
+        self->rx[self->used] = '\0';
+        float cx = -1.0f, cy = -1.0f;
+        int n = 0;
+        if (sscanf(self->rx, "CAM:blob=%f,%f,%d", &cx, &cy, &n) == 3) {
+          lf_set(x, cx);
+          lf_set(y, cy);
+          lf_set(weight, n);
+          lf_set(found, (cx >= 0.0f && cy >= 0.0f && n > 0));
+        }
+        self->used = 0;
+      } else if (self->used < (int)sizeof(self->rx) - 1) {
+        self->rx[self->used++] = c;
+      } else {
+        self->used = 0; // discard an overlong/corrupt line
+      }
+    }
+  =}
+}

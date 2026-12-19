@@ -1,0 +1,13 @@
+test/node_modules/
+bin/
+target/
+src-gen/
+include/
+build/
+.vscode/
+
+# MacOS junk
+.DS_Store
+
+# Python venv (macOS bleak install, see shell.nix)
+.venv/
