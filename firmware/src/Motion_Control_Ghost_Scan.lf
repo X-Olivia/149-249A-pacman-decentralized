@@ -1,0 +1,754 @@
+ // Ghost with a 360-degree scan at every intersection, using line counting (no gyro).
+ 
+target C {
+  platform: {
+    name: "rp2040",
+    board: "pololu_3pi_2040_robot"
+  },
+  single-threaded: true
+}
+
+import Display from "lib/Display.lf"
+import Motors from "lib/Motors.lf"
+import Line from "lib/Line.lf"
+import Camera from "lib/Camera.lf"
+import UART from "lib/UART.lf"
+import UWB from "lib/UWB.lf"
+import MotorsWithFeedback from "lib/MotorsWithFeedback.lf"
+import Encoders from "lib/Encoders.lf"
+
+//   Circular buffer type for averaging the last MAX_ENTRIES readings of each
+// line sensor (used by updatePaths), so one noisy reading doesn't trigger anything.
+preamble {=
+  #include <stdint.h>
+  #define NUM_IR_SENSORS 5
+  #define MAX_ENTRIES 10
+  // circular array to prevent robot from being too responsive to hitting white lines
+  typedef struct line_arr {
+    uint16_t val[MAX_ENTRIES];
+    int size;
+    int tail;
+  } line_arr;
+  typedef line_arr line_arr_list_t[NUM_IR_SENSORS];
+=}
+
+/**
+ * Drives the motors from the line sensors, moving between the modes
+ * listed at the top of the file.
+ * Based on Motion_control_line from Motion_Control_Ghost.lf
+ */
+reactor Motion_control_scan(p_line: time = 20 ms) {
+  preamble {=
+    #include <stdbool.h>
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <math.h>
+    #include "pico/stdlib.h"
+    #include "pico/stdio_uart.h"
+
+    // From Line-Following
+    // Power limits, black threshold and PD gains from Motion_control_line.
+    #define MIN_POWER 0.01f
+    #define MAX_POWER 0.20f
+    #define DEFAULT_POWER 0.1f
+
+    #define CALIBRATION_POWER 0.1f
+    #define THRESHOLD_BLACK 200
+    // INTERSECTION's "past the crossing" test (value[0] < 160 && value[4] < 160).
+    #define OUTER_CLEAR 160
+
+    // Line-counting thresholds from Motion_control_line's
+    #define LINE_BLACK 600
+    #define LINE_WHITE (THRESHOLD_BLACK - 20)
+
+    #define K_P (0.04f/2.0f)
+    #define K_D (K_P * 12)
+    #define SET_MOTORS(lp, rp) set_motors(motors.left_speed, motors.right_speed, (lp), (rp))
+
+    // Line-following helpers
+    float _clamp(float v) {
+      return fminf(MAX_POWER, fmaxf(MIN_POWER, v));
+    }
+
+    float _weighted_sum(uint16_t *inputs, float *weights, int n) {
+      float sum = 0.0f;
+      for (int i = 0; i < n; i++) {
+        sum += ((float)inputs[i] * weights[i]);
+      }
+      return sum;
+    }
+
+    float _compute_err(uint16_t *ir_vals) {
+      // I want it such that if the front is not detected, it reacts stronger
+      float multiplier = (1000.0f - ir_vals[2])/1000.0f + 1;
+      float weights_biased[] = { 1.0f, -multiplier, 0.0f, multiplier, -1.0f };
+      float weights_equal[] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+      float err = _weighted_sum(ir_vals, weights_biased, NUM_IR_SENSORS) / \
+        (_weighted_sum(ir_vals, weights_equal, NUM_IR_SENSORS) + 1);
+      return err;
+    }
+
+    // Sensor checks
+    bool is_front_black(uint16_t *ir_vals) { return (ir_vals[2] > THRESHOLD_BLACK); }
+    bool is_left_black(uint16_t *ir_vals)  { return (ir_vals[0] > THRESHOLD_BLACK); }
+    bool is_right_black(uint16_t *ir_vals) { return (ir_vals[4] > THRESHOLD_BLACK); }
+
+    // DRIVE's exit condition to INTERSECTION from Motion_Control_Ghost.lf
+    bool intersection_seen(uint16_t *smoothed) {
+      return is_left_black(smoothed) || is_right_black(smoothed) || !is_front_black(smoothed);
+    }
+
+    // Other constants
+    #define TURN_POWER       0.08f
+    #define INTERSECTION_MAX MSEC(800)
+    #define SCAN_TIMEOUT     SEC(10)
+    #define TURN_TIMEOUT     SEC(6)
+    #define LEAVE_MAX        MSEC(800)
+
+    // Camera constants from BlobLineFollow. The image center (120 px) is from Motion_Control_Ghost.lf's FOV_MIDPOINT
+    #define CAM_CENTER_X    120.0f   // 240 x 240 frame
+    #define CAM_DEG_PER_PX  0.25f    // ~60 deg field of view / 240 px
+    #define CAM_X_SIGN      1.0f     // -1.0f if it picks the path on the wrong side of Pacman
+    #define CAM_LAG_DEG     8.0f     // the robot keeps turning while a frame is processed and sent
+    #define BLOB_MIN_WEIGHT 20       // ignore blobs smaller than this many pixels
+
+    // UWB
+    #define UTURN_HOLD SEC(5)        // after a U-turn, no other U-turn for this long
+
+    // The paths at the current intersection
+    // Angles are degrees turned left from the way the robot was facing.
+    static float path_ang[4];
+    static char path_name[4];
+    static instant_t path_time[4];   // when the scan crossed each one
+    static int n_paths = 0;
+    static int n_crossed = 0;
+
+    // Lists the paths in left-turn order
+    static void build_paths(bool left, bool right, bool front) {
+      n_paths = 0;
+      if (left)  { path_ang[n_paths] =  90.0f; path_name[n_paths++] = 'L'; }
+      /* back */   path_ang[n_paths] = 180.0f; path_name[n_paths++] = 'B';
+      if (right) { path_ang[n_paths] = 270.0f; path_name[n_paths++] = 'R'; }
+      if (front) { path_ang[n_paths] = 360.0f; path_name[n_paths++] = 'F'; }
+      n_crossed = 0;
+    }
+
+    // Replaces the gyro heading from BlobLineFollow. Works out how far the
+    // robot had turned at time t, using the times the scan crossed each line
+    // (each line is at a known angle).
+    // Angle (degrees turned left) at time t, interpolated between line crossings.
+    static float angle_at(instant_t t, instant_t t_start) {
+      instant_t prev_t = t_start;
+      float prev_a = 0.0f;
+      for (int k = 0; k < n_crossed; k++) {
+        if (t <= path_time[k]) {
+          if (path_time[k] <= prev_t) return path_ang[k];
+          float frac = (float)(t - prev_t) / (float)(path_time[k] - prev_t);
+          if (frac < 0.0f) frac = 0.0f;
+          return prev_a + frac * (path_ang[k] - prev_a);
+        }
+        prev_t = path_time[k];
+        prev_a = path_ang[k];
+      }
+      return prev_a;   // after the last crossing the robot has stopped
+    }
+
+    // Angle between two headings, 0 to 180 degrees.
+    static float ang_dist(float a, float b) {
+      float d = fmodf(fabsf(a - b), 360.0f);
+      return d > 180.0f ? 360.0f - d : d;
+    }
+
+    // Chooses the path when SCAN finishes
+    // If Pacman is seen, choose the path closest to Pacman.
+    // If Pacman not seen, choose a random path that isn't backwards
+    static int choose_path(bool blob_found, float blob_ang) {
+      if (blob_found) {
+        int best = 0;
+        float best_d = 1000.0f;
+        for (int i = 0; i < n_paths; i++) {
+          float d = ang_dist(path_ang[i], blob_ang);
+          if (d < best_d) { best_d = d; best = i; }
+        }
+        return best;
+      }
+      int options[4];
+      int n = 0;
+      for (int i = 0; i < n_paths; i++) {
+        if (path_name[i] != 'B') options[n++] = i;
+      }
+      if (n == 0) return 0;
+      return options[rand() % n];
+    }
+  =}
+
+  // CameraPolicy passes on what it knows instead of choosing turns.
+  input blob_x: float        // Pacman's x in the camera image (only sent when a blob is seen)
+  input blob_w: int          // its size in pixels
+  input ghost_close: bool    // the other ghost is within MIN_THRESH_DIST_CM (UWB)
+  input stop: bool
+  input pow_default: float
+  output paths: bool[4]
+  timer encoder_t(0, 10ms)
+  motors = new MotorsWithFeedback()
+  encoders = new Encoders()
+  encoders.left-> motors.left
+  encoders.right-> motors.right
+  reaction(encoder_t)-> encoders.trigger{=
+    lf_set(encoders.trigger, true);
+  =}
+  // Normal
+  line = new Line()
+  disp = new Display()
+
+  // Line sensor timer
+  timer t(0, p_line)
+
+  // Driving power
+  state last_pow_default_inp: float = 0.1
+
+  // For line following
+  state leftPower: float = 0
+  state rightPower: float = 0
+
+  state availablePaths: bool[4] = {false, false, false, false}
+  state smoothenedLines: uint16_t[5] = {0, 0, 0, 0, 0}
+  state pathsArray: line_arr_list_t
+  state err_prev: float = 0.0
+
+  // Latest camera reading, and the UWB flag from BlobLineFollow
+  state blobX: float = -1.0
+  state blobW: int = 0
+  state blobTime: time = 0
+  state blobNew: bool = false
+  state ghostClose: bool = false
+  state uturnHoldUntil: time = 0
+
+  // State for INTERSECTION, SCAN and TURN.
+  state modeStart: time = 0
+  state seenLeft: bool = false
+  state seenRight: bool = false
+  state frontNow: bool = false
+  state lastFront: bool = false
+  state cntWhite: int = 0   
+  state cntBlack: int = 0
+  state blobFound: bool = false
+  state blobBestOff: float = 1000.0  
+  state blobBestX: float = 0.0
+  state blobBestTime: time = 0
+  state turnLines: int = 0   
+  state turnLeft: bool = true
+
+  // Methods for the circular buffers (sensor averaging)
+  // clears all MAX_ENTRIES slots instead of only the used ones.
+  method line_arr_reset(index: int) {=
+    line_arr* arr = &self->pathsArray[index];
+    for (int x = 0; x < MAX_ENTRIES; x++) {
+      arr->val[x] = 0;
+    }
+    arr->size = 0;
+    arr->tail = 0;
+  =}
+
+  method line_arr_get_mean(index: int): int {=
+    line_arr* arr = &self->pathsArray[index];
+    if (arr->size == 0) return 0;
+    int sum = 0;
+    for (int x = 0; x < arr->size; x++) {
+      sum += arr->val[x];
+    }
+    return sum / arr->size;
+  =}
+
+  method line_arr_add_val(index: int, val: uint16_t) {=
+    line_arr* arr = &self->pathsArray[index];
+    arr->val[arr->tail] = val;
+    arr->tail = (arr->tail + 1) % MAX_ENTRIES;
+    arr->size = arr->size == MAX_ENTRIES ? MAX_ENTRIES : arr->size + 1;
+  =}
+
+  method line_arr_reset_all() {=
+    for (int x = 0; x < NUM_IR_SENSORS; x++) {
+      line_arr_reset(x);
+    }
+  =}
+
+  // PD steering correction
+  method compute_pd(ir_vals: uint16_t*): float {=
+    float err_curr = _compute_err(ir_vals);
+    float P = K_P * err_curr;
+    float D = K_D * (err_curr - self->err_prev);
+    self->err_prev = err_curr;
+    return P + D;
+  =}
+
+  // Sets both motors
+  method set_motors(left_motor: _motorswithfeedback_left_speed_t*, right_motor: _motorswithfeedback_right_speed_t*, left_power: float, right_power: float) {=
+    int leftSign = (left_power > 0) - (left_power < 0);
+    int rightSign = (right_power > 0) - (right_power < 0);
+    self->leftPower = _clamp(fabs(left_power));
+    self->rightPower = _clamp(fabs(right_power));
+    lf_set(left_motor, leftSign * self->leftPower);
+    lf_set(right_motor, rightSign * self->rightPower);
+  =}
+
+  //   Adds a reading to the averages and sends the available paths to CameraPolicy.
+  method updatePaths(line_reflect: uint16_t*, path: _motion_control_scan_paths_t*) {=
+    for (int x = 0; x < NUM_IR_SENSORS; x++) {
+      line_arr_add_val(x, line_reflect[x]);
+      self->smoothenedLines[x] = line_arr_get_mean(x);
+    }
+    self->availablePaths[0] = is_front_black(self->smoothenedLines);
+    self->availablePaths[1] = is_left_black(self->smoothenedLines);
+    self->availablePaths[2] = true;
+    self->availablePaths[3] = is_right_black(self->smoothenedLines);
+    for (int x = 0; x < 4; x++) {
+      path->value[x] = self->availablePaths[x];
+    }
+    lf_set_present(path);
+  =}
+
+  // Returns true on the reading where a new line is counted.
+  method count_line(center: uint16_t): bool {=
+    if (self->cntWhite > self->cntBlack && center > LINE_BLACK) {
+      self->cntBlack++;
+      return true;
+    } else if (self->cntWhite <= self->cntBlack && center < LINE_WHITE) {
+      self->cntWhite++;
+    }
+    return false;
+  =}
+
+  // From Motion_control_line reset these counters by declaring them
+  method reset_count() {=
+    self->cntWhite = 0;
+    self->cntBlack = 0;
+  =}
+
+  // Startup
+  reaction(startup) {=
+    // printf also goes out UART0 (the 9600-baud camera link) by default, where every
+    // line blocks the control loop for tens of ms. Keep printf on USB only.
+    stdio_set_driver_enabled(&stdio_uart, false);
+  =}
+
+  //   Trigger line-sensor reading
+  reaction(t) -> line.trigger {=
+    lf_set(line.trigger, true);
+  =}
+
+  // Store the inputs from CameraPolicy
+  reaction(blob_x, blob_w) {=
+    if (!blob_x->is_present) return;
+    self->blobX = blob_x->value;
+    self->blobW = blob_w->is_present ? blob_w->value : 0;
+    self->blobTime = lf_time_logical();
+    self->blobNew = true;
+  =}
+
+  reaction(ghost_close) {=
+    self->ghostClose = ghost_close->value;
+  =}
+
+  // Motion_control_line's pow_default reaction.
+  reaction(pow_default) {=
+    self->last_pow_default_inp = pow_default->value;
+  =}
+
+  // Run timer: once calibration is done, show the seconds since it finished on
+  // line 3 (same format as the calibration timer). Declared outside the modes so
+  // it keeps counting through DRIVE, INTERSECTION, SCAN, TURN and LEAVE.
+  state runStart: time = 0           // when calibration finished (0 = not yet)
+  timer run_clock(0, 1 s)
+  reaction(run_clock) -> disp.line3 {=
+    if (self->runStart == 0) return;   // still calibrating; CALIBRATE shows its own timer
+    static char buf[17];
+    snprintf(buf, 17, "time:%8d s", (int)((lf_time_logical() - self->runStart) / SEC(1)));
+    lf_set(disp.line3, buf);
+  =}
+
+  // CALIBRATE (initial mode)                                            
+  // Motors off for 5 s while the robot is rolled over the line and the floor.
+  //   -> DRIVE after 5 s
+  initial mode CALIBRATE {
+    reset state count: int = 0
+    timer seconds(0, 1 s)  // Timer used to display seconds.
+    timer end_calibration(5 s)
+    reaction(reset, startup) -> motors.left_speed, motors.right_speed, disp.line0, disp.line1, disp.line2 {=
+      lf_set(motors.left_speed, CALIBRATION_POWER);
+      lf_set(motors.right_speed, -CALIBRATION_POWER);
+      lf_set(disp.line0, "CALIBRATING");
+      lf_set(disp.line1, "Roll robot over");
+      lf_set(disp.line2, "light and dark.");
+    =}
+    reaction(seconds) -> disp.line3 {=
+      static char buf[17];
+      snprintf(buf, 17, "time:%8d s", self->count++);
+      lf_set(disp.line3, buf);
+    =}
+
+    // CALIBRATE -> DRIVE
+    reaction(end_calibration) -> reset(DRIVE), line.calibrate, disp.line0, disp.line1, disp.line2, disp.line3 {=
+      lf_set(disp.line0, "CALIBRATION DONE!");
+      lf_set(disp.line1, "");
+      lf_set(disp.line2, "");
+      lf_set(disp.line3, "time:       0 s");   // run timer starts at 0
+      self->runStart = lf_time_logical();
+      lf_set(line.calibrate, false);
+      srand(time_us_32());   // different random choices on every run
+      lf_set_mode(DRIVE);
+    =}
+  }
+
+  // STOP                                                                
+  // Motors off until `stop` is false.  -> DRIVE when stop = false
+  // This mode was intented to stop the game after it's done/to pause it, but we did not implemeent this
+  mode STOP {
+    reaction(reset) -> motors.left_speed, motors.right_speed {=
+      SET_MOTORS(0, 0);
+    =}
+    reaction(stop) -> reset(DRIVE) {=
+      if (!stop->value) {
+        lf_set_mode(DRIVE);
+      }
+    =}
+  }
+
+  // DRIVE 
+  // PD line following
+  //   -> TURN          other ghost close (UWB) and no U-turn in the last 5 s
+  //   -> INTERSECTION  left or right path seen, or the line ahead ends
+  //   -> STOP          stop = true
+  mode DRIVE {
+    // On entry: clear the sensor averages and start straight.  [New] the reset of
+    // the averages;   the straight start.
+    reaction(reset) -> motors.left_speed, motors.right_speed {=
+      line_arr_reset_all();   // forget readings taken during the turn
+      self->err_prev = 0.0f;
+      SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
+    =}
+
+    // DRIVE -> STOP   
+    reaction(stop) -> reset(STOP) {=
+      if (stop->value) {
+        lf_set_mode(STOP);
+      }
+    =}
+
+    // Check for a U-turn, then an intersection, otherwise follow the line.
+    reaction(line.reflect) -> motors.left_speed, motors.right_speed, reset(INTERSECTION), reset(TURN), paths {=
+      updatePaths(line.reflect->value, paths);
+      instant_t now = lf_time_logical();
+
+      // DRIVE -> TURN    (adapted) Motion_Control_Ghost.lf's U-turn: when the
+      // other ghost is close, turn left one line (TURN_LEFT_ONELINE), then hold for 5 s.
+      // UWB: the other ghost is close -> U-turn (turn left 1 line = the way we came)
+      if (self->ghostClose && now >= self->uturnHoldUntil) {
+        self->uturnHoldUntil = now + UTURN_HOLD;
+        self->turnLines = 1;
+        self->turnLeft = true;
+        lf_set_mode(TURN);
+        return;
+      }
+
+      // DRIVE -> INTERSECTION  remember which side paths were seen on the way in.
+      if (intersection_seen(self->smoothenedLines)) {
+        self->seenLeft = is_left_black(self->smoothenedLines);
+        self->seenRight = is_right_black(self->smoothenedLines);
+        lf_set_mode(INTERSECTION);
+        return;
+      }
+
+      // Stay in DRIVE    PD line following from Motion_control_line's DRIVE
+      float correction = compute_pd(self->smoothenedLines);
+      SET_MOTORS(self->last_pow_default_inp + correction, self->last_pow_default_inp - correction);
+    =}
+  }
+
+  // INTERSECTION
+  // Drive straight across the crossing so the wheels end up over it, noting
+  // any left or right path the outer sensors pass over.
+  mode INTERSECTION {
+    reaction(reset) -> motors.left_speed, motors.right_speed {=
+      self->modeStart = lf_time_logical();
+      self->lastFront = false;
+      SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
+    =}
+
+    reaction(line.reflect) -> reset(SCAN), reset(TURN) {=
+      uint16_t *v = line.reflect->value;
+      if (is_left_black(v))  self->seenLeft = true;
+      if (is_right_black(v)) self->seenRight = true;
+
+      // INTERSECTION -> SCAN
+      bool cleared = v[0] < OUTER_CLEAR && v[4] < OUTER_CLEAR;
+      bool timed_out = lf_time_logical() - self->modeStart > INTERSECTION_MAX;
+      if (cleared || timed_out) {
+        // front path = the center sensor is on a line now that we are past the crossing
+        // (this reading or the one before, to ride out one noisy reading)
+
+        self->frontNow = is_front_black(v) || self->lastFront;
+
+        // turn if only one choice
+        if (self->seenLeft + self->seenRight + self->frontNow == 1) {
+          if (self->seenLeft){
+            self->turnLeft = true;
+            self->turnLines = 1;
+            lf_set_mode(TURN);
+            return;
+          }
+          if (self->seenRight){
+            self->turnLeft = false;
+            self->turnLines = 1;
+            lf_set_mode(TURN);
+            return;
+          }
+        }
+        
+        lf_set_mode(SCAN);
+        return;
+      }
+      self->lastFront = is_front_black(v);
+    =}
+  }
+
+  // SCAN
+  // Spin left through all N paths, counting lines (one full turn), while
+  // keeping the camera reading where Pacman was closest to the image center.
+  // Then choose a path.
+  //   -> TURN   N lines counted, chosen path is another line
+  //             / turn the shorter way to it
+  //   -> LEAVE  N lines counted, already on the chosen path
+  //   -> TURN   10 s without counting N lines / turn left 1 line
+  mode SCAN {
+    // On entry: list the paths, reset the line count and camera reading, start spinning left.
+    reaction(reset) -> motors.left_speed, motors.right_speed {=
+      build_paths(self->seenLeft, self->seenRight, self->frontNow);
+      reset_count();
+      self->modeStart = lf_time_logical();
+      self->blobFound = false;
+      self->blobBestOff = 1000.0f;
+      self->blobNew = false;    // only use camera readings taken during the scan
+
+      SET_MOTORS(-TURN_POWER, TURN_POWER);   // turn left, like a positive turn command
+    =}
+
+    reaction(line.reflect) -> motors.left_speed, motors.right_speed, reset(TURN), reset(LEAVE) {=
+      instant_t now = lf_time_logical();
+
+      // Keep the camera reading closest to the image center (most accurate angle)
+      if (self->blobNew) {
+        self->blobNew = false;
+        float off_px = self->blobX - CAM_CENTER_X;
+        if (self->blobW >= BLOB_MIN_WEIGHT && self->blobX >= 0.0f && fabsf(off_px) < self->blobBestOff) {
+          self->blobBestOff = fabsf(off_px);
+          self->blobBestX = self->blobX;
+          self->blobBestTime = self->blobTime;
+          self->blobFound = true;
+        }
+      }
+
+      // Count lines and record when each one was crossed.
+      if (count_line(line.reflect->value[2])) {
+        path_time[n_crossed++] = now;
+      }
+
+      bool done = n_crossed >= n_paths;
+      bool timed_out = now - self->modeStart > SCAN_TIMEOUT;
+      if (!done && !timed_out) return;   // stay in SCAN
+
+      SET_MOTORS(0, 0);
+
+      // SCAN -> TURN (timeout)  [New]
+      if (!done) {
+        // Counted fewer lines than paths: the path count was probably wrong.
+        // Turn onto the next line and carry on from there.
+        self->turnLines = 1;
+        self->turnLeft = true;
+        lf_set_mode(TURN);
+        return;
+      }
+
+      // Pacman's direction = how far the robot had turned
+      // when the reading was taken, plus where Pacman was in the image. The amount
+      // turned comes from angle_at
+      float blob_ang = 0.0f;
+      if (self->blobFound) {
+        float off_deg = CAM_X_SIGN * (CAM_CENTER_X - self->blobBestX) * CAM_DEG_PER_PX;
+        blob_ang = angle_at(self->blobBestTime, self->modeStart) + off_deg - CAM_LAG_DEG;
+      }
+      int j = choose_path(self->blobFound, blob_ang);
+
+      int left_lines = (j + 1) % n_paths;     // keep turning left
+      int right_lines = n_paths - 1 - j;      // turn back right
+      if (j == n_paths - 1) left_lines = right_lines = 0;
+
+      // SCAN -> LEAVE (already on the chosen path) or SCAN -> TURN (the shorter way)
+      if (left_lines == 0 && right_lines == 0) {
+        lf_set_mode(LEAVE);          // already facing it
+      } else {
+        self->turnLeft = left_lines <= right_lines;
+        self->turnLines = self->turnLeft ? left_lines : right_lines;
+        lf_set_mode(TURN);
+      }
+    =}
+  }
+
+  // TURN
+  // Spin left or right until `turnLines` lines are counted (Motion_control_line's
+  // line-counting TURN, spin direction as its +/- turn command).
+  //   -> LEAVE  lines counted, or 6 s timeout [New] / motors off
+  // Entered from SCAN (turn to the chosen path, or after a timeout) and from
+  // DRIVE (U-turn).
+  mode TURN {
+    reaction(reset) -> motors.left_speed, motors.right_speed {=
+      reset_count();
+      self->modeStart = lf_time_logical();
+      if (self->turnLeft) SET_MOTORS(-TURN_POWER, TURN_POWER);
+      else                SET_MOTORS(TURN_POWER, -TURN_POWER);
+    =}
+
+    // TURN -> LEAVE
+    reaction(line.reflect) -> motors.left_speed, motors.right_speed, reset(LEAVE) {=
+      count_line(line.reflect->value[2]);
+      bool timed_out = lf_time_logical() - self->modeStart > TURN_TIMEOUT;
+      if (self->cntBlack >= self->turnLines || timed_out) {
+        SET_MOTORS(0, 0);
+        lf_set_mode(LEAVE);
+      }
+    =}
+  }
+
+  // LEAVE
+  // Drive straight until both outer sensors are off the crossing, then follow
+  // the line again. This is what Motion_control_line's INTERSECTION did after a
+  // turn (prevState == 1)
+  mode LEAVE {
+    reaction(reset) -> motors.left_speed, motors.right_speed {=
+      self->modeStart = lf_time_logical();
+      SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
+    =}
+
+    // LEAVE -> DRIVE
+    reaction(line.reflect) -> reset(DRIVE) {=
+      uint16_t *v = line.reflect->value;
+      bool cleared = v[0] < OUTER_CLEAR && v[4] < OUTER_CLEAR;
+      if (cleared || lf_time_logical() - self->modeStart > LEAVE_MAX) {
+        lf_set_mode(DRIVE);
+      }
+    =}
+  }
+}
+
+/**
+ * Passes Pacman's position to the motion control,
+ * slows down as the other ghost gets close, and flags when it is close enough
+ * for a U-turn.
+ */
+reactor CameraPolicy(p_line: time = 20 ms) {
+  //   Same constants as Motion_Control_Ghost.lf's CameraPolicy;
+  preamble {=
+    #include <math.h>
+
+    #define POW_FULL 0.15f
+    #define POW_REDUCED 0.1f   // lowest power that reliably starts from rest
+
+    #define MAX_THRESH_AGE 5.0f
+
+    // At or below this distance: slowest speed, and a U-turn
+    #define MIN_THRESH_DIST_CM 30.0f
+
+    // A U-turn needs a reading at most this old
+    #define UTURN_MAX_DIST_AGE SEC(1)
+  =}
+
+  //   The FSM reactor.
+  motion_control = new Motion_control_scan(p_line = p_line)
+  disp = new Display()
+
+  //   x and dist inputs; weight is [New].
+  input x: float
+  input weight: int
+  input dist: float  // UWB distance to the other ghost (cm)
+
+  //   UWB distance state and the 100 ms check timer.
+  state last_dist: float = 0
+  state last_dist_time: time = 0
+  timer t_dist_check(0, 100 ms)
+
+  state driving: bool = false  // false until calibration is done
+
+  // x and weight are passed on to the FSM
+  // Must come before the reaction to motion_control.paths (otherwise LF sees a
+  // causality loop: paths -> this reactor -> motion_control -> paths)
+  reaction(x, weight) -> motion_control.blob_x, motion_control.blob_w, disp.line1 {=
+    if (!x->is_present) return;
+
+    if (self->driving) {
+      static char buf_x[17];
+      snprintf(buf_x, 17, "x: %.2f", x->value);
+      lf_set(disp.line1, buf_x);
+    }
+
+    int w = weight->is_present ? weight->value : 0;
+    lf_set(motion_control.blob_x, x->value);
+    lf_set(motion_control.blob_w, w);
+  =}
+
+  // Every 100 ms: driving power from the UWB distance (0.10 when far, down
+  // to 0.07 at 30 cm or when readings are old), same formula as Motion_Control_Ghost.lf.
+  // The ghost_close flag (fresh reading <= 30 cm) is  's U-turn condition,
+  // now sent to the FSM, which does the U-turn in DRIVE.
+  reaction(t_dist_check) -> motion_control.pow_default, motion_control.ghost_close, disp.line2 {=
+    instant_t now = lf_time_logical();
+    float time_wout_msmt = (now - self->last_dist_time) / 1e9f;  // LF time is in ns
+
+    float frac_age = fminf(time_wout_msmt / MAX_THRESH_AGE, 1.0f);                // higher means more stale
+    float frac_dist = fminf(MIN_THRESH_DIST_CM / (self->last_dist + 1.0f), 1.0f);
+    float frac = fmaxf(frac_age, frac_dist);
+
+    float power = POW_FULL - ((POW_FULL - POW_REDUCED) * frac);
+
+    bool dist_fresh = self->last_dist_time != 0  // a reading has arrived
+                      && now - self->last_dist_time < UTURN_MAX_DIST_AGE;
+    lf_set(motion_control.ghost_close, dist_fresh && self->last_dist <= MIN_THRESH_DIST_CM);
+
+    if (self->driving) {
+      static char buf_dist[17];
+      if (lf_time_logical() - self->last_dist_time < SEC(5)) {
+        snprintf(buf_dist, 17, "d: %.1f cm", self->last_dist);
+        lf_set(disp.line2, buf_dist);
+      } else {
+        lf_set(disp.line2, "d: ---");
+      }
+      lf_set(motion_control.pow_default, power);
+    }
+  =}
+
+  // paths are only sent once calibration is done and the robot is driving
+  reaction(motion_control.paths) {=
+    self->driving = true;
+  =}
+
+  // store the latest UWB distance.
+  reaction(dist) {=
+    self->last_dist = dist->value;
+    self->last_dist_time = lf_time_logical();
+  =}
+}
+
+// fits everything together!
+main reactor {
+  camera = new Camera()
+  uart = new UART()
+
+  uart.cam_out -> camera.uart_data
+  cam_policy = new CameraPolicy()
+
+  camera.x -> cam_policy.x
+  camera.weight -> cam_policy.weight
+
+  uwb = new UWB()
+  uart.uwb_out -> uwb.uart_data
+  uwb.dist -> cam_policy.dist
+}

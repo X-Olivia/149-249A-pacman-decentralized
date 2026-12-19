@@ -1,0 +1,90 @@
+{
+  "configs": [
+    {
+      "policy": "random",
+      "fov_deg": 55.0,
+      "max_range": 50.0,
+      "fps": 10.0,
+      "p_detect": 0.9,
+      "speed": 30.0,
+      "rotation_speed_deg": 90.0,
+      "diameter": 10.0,
+      "timeout": 600.0,
+      "dt": 0.01
+    },
+    {
+      "policy": "camera",
+      "fov_deg": 55.0,
+      "max_range": 25.0,
+      "fps": 10.0,
+      "p_detect": 0.9,
+      "speed": 30.0,
+      "rotation_speed_deg": 90.0,
+      "diameter": 10.0,
+      "timeout": 600.0,
+      "dt": 0.01
+    },
+    {
+      "policy": "camera",
+      "fov_deg": 55.0,
+      "max_range": 50.0,
+      "fps": 10.0,
+      "p_detect": 0.9,
+      "speed": 30.0,
+      "rotation_speed_deg": 90.0,
+      "diameter": 10.0,
+      "timeout": 600.0,
+      "dt": 0.01
+    },
+    {
+      "policy": "camera",
+      "fov_deg": 55.0,
+      "max_range": 75.0,
+      "fps": 10.0,
+      "p_detect": 0.9,
+      "speed": 30.0,
+      "rotation_speed_deg": 90.0,
+      "diameter": 10.0,
+      "timeout": 600.0,
+      "dt": 0.01
+    },
+    {
+      "policy": "camera",
+      "fov_deg": 55.0,
+      "max_range": 100.0,
+      "fps": 10.0,
+      "p_detect": 0.9,
+      "speed": 30.0,
+      "rotation_speed_deg": 90.0,
+      "diameter": 10.0,
+      "timeout": 600.0,
+      "dt": 0.01
+    },
+    {
+      "policy": "camera",
+      "fov_deg": 55.0,
+      "max_range": 150.0,
+      "fps": 10.0,
+      "p_detect": 0.9,
+      "speed": 30.0,
+      "rotation_speed_deg": 90.0,
+      "diameter": 10.0,
+      "timeout": 600.0,
+      "dt": 0.01
+    }
+  ],
+  "max_ranges": [
+    25.0,
+    50.0,
+    75.0,
+    100.0,
+    150.0
+  ],
+  "placements": 100,
+  "reps": 100,
+  "seeds": "placement_id * 1000 + rep, shared by every config",
+  "trials": 60000,
+  "date": "2026-11-29T01:57:10",
+  "git_commit": "e16ea5afe04937fb46f45fc5bf7abe4a626a43e1-dirty",
+  "runtime_s": 32.6
+}

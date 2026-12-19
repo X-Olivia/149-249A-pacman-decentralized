@@ -1,0 +1,535 @@
+target C {
+  platform: {
+    name: "rp2040",
+    board: "pololu_3pi_2040_robot"
+  },
+  single-threaded: true
+}
+
+import Display from "lib/Display.lf"
+import Motors from "lib/Motors.lf"
+import Line from "lib/Line.lf"
+import Camera from "lib/Camera.lf"
+import UART from "lib/UART.lf"
+import UWB from "lib/UWB.lf"
+
+preamble{=
+  #include <stdint.h>
+  #define NUM_IR_SENSORS 5
+  #define MAX_ENTRIES 10
+  // circular array to prevent robot from being too responsive to hitting white lines
+  typedef struct line_arr {
+    uint16_t val[MAX_ENTRIES];
+    int size;
+    int tail;
+  } line_arr;
+  typedef line_arr line_arr_list_t[NUM_IR_SENSORS];  
+=}
+
+// This reactor only takes in a turn input. It will turn that amount of lines. it is up to the user to decide how many lines are appropriate, and when those turns are appropriate
+// It provides availablePaths for users to make the appropriate action
+reactor Motion_control_line (p_line: time = 20ms) {
+  /*
+    Todo: 
+    Rotate relative to player
+
+  */
+  preamble {=
+    #include <stdbool.h>
+    #include <math.h>
+    #define MIN_POWER 0.01f
+    #define MAX_POWER 0.20f
+    #define DEFAULT_POWER 0.1f
+
+    #define THRESHOLD_BLACK 200
+
+    #define K_P (0.04f/2.0f)
+    #define K_D (K_P * 12)
+    #define SET_MOTORS(lp, rp) set_motors(motor.left_power, motor.right_power, (lp), (rp))
+
+    float _clamp(float v) {
+      return fminf(MAX_POWER, fmaxf(MIN_POWER, v));
+    }  
+
+    float _weighted_sum(uint16_t *inputs, float *weights, int n) {
+      float sum = 0.0f;
+      for (int i = 0; i < n; i++) {
+        sum += ((float)inputs[i] * weights[i]);
+      }
+      return sum;
+    }
+
+    float _compute_err(uint16_t *ir_vals) {
+      // I want it such that if the front is not detected, it reacts stronger
+      float multiplier = (1000.0f - ir_vals[2])/1000.0f + 1;
+      float weights_biased[] = { 1.0f, -multiplier, 0.0f, multiplier, -1.0f };
+      float weights_equal[] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+      float err = _weighted_sum(ir_vals, weights_biased, NUM_IR_SENSORS) / \
+        (_weighted_sum(ir_vals, weights_equal, NUM_IR_SENSORS) + 1);
+      return err;
+    }
+
+    bool is_front_black(uint16_t *ir_vals) {
+        return (ir_vals[2] > THRESHOLD_BLACK);
+    }
+
+    bool is_left_black(uint16_t *ir_vals) {
+        return (ir_vals[0] > THRESHOLD_BLACK);
+    }
+
+    bool is_right_black(uint16_t *ir_vals) {
+        return (ir_vals[4] > THRESHOLD_BLACK);
+    }
+
+    bool is_turn(uint16_t *ir_vals) {
+      return is_left_black(ir_vals) || is_right_black(ir_vals);
+    }
+
+    // kinda redundant
+    bool left_turn_possible(uint16_t *ir_vals) {
+      return is_left_black(ir_vals);
+    }
+    bool right_turn_possible(uint16_t *ir_vals) {
+      return is_right_black(ir_vals);
+    }
+    bool front_possible(uint16_t *ir_vals) {
+      return is_front_black(ir_vals);
+    }
+
+  =}
+
+  input turn: int
+  input stop: bool
+  input pow_default: float
+  output paths: bool[4]
+  motor = new Motors()
+  line = new Line()
+  disp = new Display()
+
+  timer t(0, p_line)
+  logical action clear
+
+  state last_pow_default_inp: float = 0.1
+
+  state leftPower: float = 0
+  state rightPower: float = 0
+
+  state availablePaths: bool[4] = {false, false, false, false}
+  state smoothenedLines: uint16_t[5] = {0, 0, 0, 0, 0}
+  state pathsArray: line_arr_list_t
+  state turnNum: int = 0
+  state prevState: int = 0
+
+  state err_prev: float = 0.0
+  state last_cmd: int = 0
+
+  reaction(t) -> line.trigger {=
+    lf_set(line.trigger, true);
+  =}
+
+  method line_arr_reset(index: int){=
+    line_arr* arr = &self->pathsArray[index];
+    for (int x = 0; x < arr->size; x++){
+      arr->val[x] = 0;
+    }  
+    arr->size = 0;
+    arr->tail = 0;
+  =}
+  method line_arr_get_mean(index: int): int{=
+    line_arr* arr = &self->pathsArray[index];
+    if (arr->size == 0) return 0;
+    int sum = 0;
+    for (int x = 0; x < arr->size; x++){
+      sum += arr->val[x];
+    }  
+    return sum / arr->size;
+  =}
+  method line_arr_add_val(index: int, val: uint16_t){=
+    line_arr* arr = &self->pathsArray[index];
+    arr->val[arr->tail] = val;
+    arr->tail = (arr->tail + 1) % MAX_ENTRIES;
+    arr->size = arr->size == MAX_ENTRIES ? MAX_ENTRIES : arr->size + 1;
+  =}
+  method line_arr_reset_all(){=
+    for (int x = 0; x < NUM_IR_SENSORS; x++){
+      line_arr_reset(x);
+    }  
+  =}
+
+  // States: self->err_prev
+  method compute_pd(ir_vals: uint16_t*): float {=
+    float err_curr = _compute_err(ir_vals);
+    float P = K_P * err_curr;
+    float D = K_D * (err_curr - self->err_prev);
+    self->err_prev = err_curr;
+    return P + D; // this is the correction value    
+  =}
+
+  // Outputs: motor.left_power and motor.right_power
+  // States: self->leftPower, self->rightPower
+  method set_motors(left_motor: _motors_left_power_t*, right_motor: _motors_right_power_t*, left_power: float, right_power: float) {=
+    int leftSign = (left_power > 0) - (left_power < 0);
+    int rightSign = (right_power > 0) - (right_power < 0);
+    self->leftPower = _clamp(fabs(left_power));
+    self->rightPower = _clamp(fabs(right_power));
+    lf_set(left_motor, leftSign * self->leftPower);
+    lf_set(right_motor, rightSign * self->rightPower);
+  =}
+
+  method updatePaths(line_reflect: uint16_t*, path: _motion_control_line_paths_t*) {=
+    for (int x = 0; x < NUM_IR_SENSORS; x++) {
+      line_arr_add_val(x, line_reflect[x]);
+      self->smoothenedLines[x] = line_arr_get_mean(x);
+    }
+
+      self->availablePaths[0] = front_possible(self->smoothenedLines);
+      self->availablePaths[1] = left_turn_possible(self->smoothenedLines);
+      self->availablePaths[2] = true;
+      self->availablePaths[3] = right_turn_possible(self->smoothenedLines);
+    for (int x = 0; x < 4; x++) {
+      path->value[x] = self->availablePaths[x];
+    }
+    lf_set_present(path);
+  =}
+  
+  reaction(turn) {=
+    self->last_cmd = turn->value;  
+  =}
+
+  reaction(pow_default) {=
+    self->last_pow_default_inp = pow_default->value;
+  =}
+
+  initial mode CALIBRATE {
+    reset state count: int = 0
+    timer seconds(0, 1 s)  // Timer used to display seconds.
+    timer end_calibration(5 s)
+    reaction(reset, startup) -> motor.left_power, motor.right_power, disp.line0, disp.line1, disp.line2 {=
+      lf_set(motor.left_power, 0);
+      lf_set(motor.right_power, 0);
+      lf_set(disp.line0, "CALIBRATING");
+      lf_set(disp.line1, "Roll robot over");
+      lf_set(disp.line2, "light and dark.");
+    =}
+
+    reaction(seconds) -> disp.line3 {=
+      static char buf[17];
+      snprintf(buf, 17, "time:%8d s", self->count++);
+      lf_set(disp.line3, buf);
+    =}
+
+    reaction(end_calibration) -> reset(DRIVE), line.calibrate, motor.left_power, motor.right_power, disp.line0, disp.line1, disp.line2, disp.line3 {=
+      lf_set(disp.line0, "CALIBRATION DONE!");
+      lf_set(disp.line1, "");
+      lf_set(disp.line2, "");
+      lf_set(disp.line3, "");
+      lf_set(line.calibrate, false);
+      lf_set_mode(DRIVE);
+    =}
+  }
+
+  mode STOP {
+    reaction(reset) -> motor.left_power, motor.right_power {=
+      SET_MOTORS(0, 0);
+    =}
+    reaction(stop) -> reset(DRIVE){=
+      if (!stop->value) {
+        lf_set_mode(DRIVE);
+      }
+    =}
+    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(INTERSECTION), paths {=
+      updatePaths(line.reflect->value, paths);
+    =}
+  }
+
+  mode DRIVE {
+    reaction(reset) -> motor.left_power, motor.right_power {=
+      SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
+      self->prevState = 0;
+    =}
+    reaction(stop) -> reset(STOP){=
+      if (stop->value) {
+        lf_set_mode(STOP);
+      }
+    =}
+    reaction(line.reflect) -> motor.left_power, motor.right_power, reset(INTERSECTION), paths {=
+      updatePaths(line.reflect->value, paths);
+      if (self->last_cmd != 0 || !front_possible(self->smoothenedLines)) {
+        lf_set_mode(INTERSECTION);
+        return;
+      } 
+      float correction = compute_pd(self->smoothenedLines);
+      SET_MOTORS(self->last_pow_default_inp + correction, self->last_pow_default_inp - correction);
+    =}
+  }
+  // GO forward 
+  mode INTERSECTION {
+    reaction(reset) -> motor.left_power, motor.right_power{=
+      SET_MOTORS(self->last_pow_default_inp, self->last_pow_default_inp);
+    =}
+    reaction(stop) -> reset(STOP){=
+      if (stop->value) {
+        lf_set_mode(STOP);
+      }
+    =}
+    reaction(line.reflect) -> reset(TURN), reset(DRIVE), paths{=
+      updatePaths(line.reflect->value, paths);
+      if (line.reflect->value[0] < 160 && line.reflect->value[4] < 160) {
+        if (self->prevState == 0) {
+          lf_set_mode(TURN);
+        } else {
+          lf_set_mode(DRIVE);
+        }
+      }
+    =}
+  }
+
+  // in turn mode, we stop and wait for a command, then follow that command
+  mode TURN {
+    reset state turn_count_black: int = 0
+    reset state turn_count_white: int = 0
+    reset state num_turn: int = 0
+    reset state cmd_accepted: bool = false;
+       
+    reaction(reset, turn) -> clear, motor.left_power, motor.right_power, reset(INTERSECTION){=      
+      if (!self->cmd_accepted){
+      self->prevState = 1;
+        if (self->last_cmd == 0) {
+          if (self->availablePaths[0] == 1) {
+            lf_set_mode(INTERSECTION);
+          } else {
+            SET_MOTORS(0,0);    
+          }
+        } else {
+          self->num_turn = abs(self->last_cmd);
+          int sign = (self->last_cmd > 0) ? 1 : -1;
+          self->leftPower = -DEFAULT_POWER * sign; // kept at DEFAULT_POWER on purpose
+          self->rightPower = DEFAULT_POWER * sign;
+          SET_MOTORS(self->leftPower, self->rightPower);
+          self->cmd_accepted = true;
+        }
+      }
+    =}
+    reaction(line.reflect) -> reset(INTERSECTION) {=
+      if (self->cmd_accepted){
+        if (self->turn_count_white > self->turn_count_black && line.reflect->value[2] > 600) {
+          self->turn_count_black++;
+        } else if (self->turn_count_white <= self->turn_count_black && line.reflect->value[2] < THRESHOLD_BLACK - 20) {
+          self->turn_count_white++;
+        }
+        if (self->num_turn == self->turn_count_black) {
+          lf_set_mode(INTERSECTION);
+          self->last_cmd = 0;
+          line_arr_reset_all();
+        }
+      }
+    =}
+  }
+}
+
+reactor CameraPolicy (p_line: time= 20ms) {
+  preamble {=
+    #include <math.h>
+
+    #define X_INVALID (-1.0f)
+
+    #define DELAY_NONE 0
+
+    #define GO_STRAIGHT 0
+    #define TURN_LEFT_ONELINE 1
+    #define TURN_LEFT_TWOLINE 2
+    #define TURN_RIGHT_ONELINE (-1)
+
+    #define FOV_MIDPOINT (120.0f)
+    #define FOV_ERR (30.0f)
+
+    #define X_MAX_AGE MSEC(2000)
+
+    #define POW_FULL 0.10f
+    #define POW_REDUCED 0.07f   // lowest power that reliably starts from rest
+
+    #define MAX_THRESH_AGE 5.0f
+
+    // At or below this distance: slowest speed, and a U-turn
+    #define MIN_THRESH_DIST_CM 30.0f
+
+    // A U-turn needs a reading at most this old
+    #define UTURN_MAX_DIST_AGE SEC(1)
+    // After a U-turn, no other move is scheduled for this long
+    #define UTURN_HOLD SEC(5)
+
+    #define IDX_PATH_STRAIGHT 0
+    #define IDX_PATH_LEFT 1
+    #define IDX_PATH_RIGHT 3
+
+    // A move number that never matches (for when fewer than 3 moves are allowed)
+    #define NO_MOVE 99
+
+    // Whether a move (GO_STRAIGHT, TURN_LEFT_ONELINE, ...) has a path to take
+    static bool move_possible(bool *paths, int move) {
+      switch (move) {
+        case GO_STRAIGHT:        return paths[IDX_PATH_STRAIGHT];
+        case TURN_LEFT_ONELINE:  return paths[IDX_PATH_LEFT];
+        case TURN_RIGHT_ONELINE: return paths[IDX_PATH_RIGHT];
+        default:                 return false;
+      }
+    }
+  =}
+
+  motion_control = new Motion_control_line(p_line = p_line)
+  disp = new Display()
+  
+  input x: float
+  input dist: float  // UWB distance to the other ghost (cm)
+  state last_x: float = 0
+  state last_x_time: time = 0
+
+  state last_dist: float = 0
+  state last_dist_time: time = 0
+  timer t_dist_check(0, 100 ms)
+
+  state driving: bool = false  // false during calibration, which uses line3 for its countdown
+  state hold_until: time = 0   // no moves are scheduled before this time (after a U-turn)
+  logical action delay_turn: int
+
+
+  // Schedules the first of the three moves, in priority order, that has a path.
+  // Schedules nothing if none of them do. turn_action is delay_turn.
+  method schedule_move(turn_action: void*, paths: bool*, fst: int, snd: int, thrd: int) {=
+    int moves[3] = {fst, snd, thrd};
+    for (int i = 0; i < 3; i++) {
+      if (move_possible(paths, moves[i])) {
+        lf_schedule_int(turn_action, DELAY_NONE, moves[i]);
+        return;
+      }
+    }
+  =}
+
+  reaction(startup) {=
+    self->last_x = X_INVALID;
+  =}
+
+  reaction(x) -> disp.line1 {=
+    self->last_x = x->value;
+    self->last_x_time = lf_time_logical();
+    
+    static char buf_x[17];
+    snprintf(buf_x, 17, "x: %.2f", self->last_x);
+    lf_set(disp.line1, buf_x);
+  =}
+
+  reaction (delay_turn) -> motion_control.turn, disp.line2 {=
+    static char buf_turn[17];
+    snprintf(buf_turn, 17, "turn: %d", delay_turn->value);
+    lf_set(disp.line2, buf_turn);
+
+    lf_set(motion_control.turn, delay_turn->value);
+  =}
+
+  reaction(t_dist_check) -> motion_control.pow_default, disp.line3 {=
+    float time_wout_msmt = (lf_time_logical() - self->last_dist_time) / 1e9f;  // LF time is in ns
+
+    float frac_age = fminf(time_wout_msmt / MAX_THRESH_AGE, 1.0f);                // higher means more stale
+    float frac_dist = fminf(MIN_THRESH_DIST_CM / (self->last_dist + 1.0f), 1.0f);
+    float frac = fmaxf(frac_age, frac_dist);
+
+    float power = POW_FULL - ((POW_FULL - POW_REDUCED) * frac);
+
+    if (self->driving) {
+      static char buf_dist[17];
+      if (lf_time_logical() - self->last_dist_time < SEC(5)) {
+        snprintf(buf_dist, 17, "d: %.1f cm", self->last_dist);
+        lf_set(disp.line3, buf_dist);
+      } else {
+        lf_set(disp.line3, "d: ---");
+      }
+
+      lf_set(motion_control.pow_default, power);
+    }
+  =}
+
+  // need to schedule bc of cyclic reaction
+  // Only runs when Motion_control_line sends paths (not during TURN), so a U-turn
+  // is only requested when the robot can act on it.
+  reaction (motion_control.paths, x) -> delay_turn {=
+    bool *paths = motion_control.paths->value;
+    instant_t now = lf_time_logical();
+
+    // The other ghost is close: U-turn. Next to a left branch this turns left instead.
+    bool dist_fresh = self->last_dist_time != 0  // a reading has arrived
+                      && now - self->last_dist_time < UTURN_MAX_DIST_AGE;
+    if (dist_fresh && self->last_dist <= MIN_THRESH_DIST_CM && now >= self->hold_until) {
+      lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
+      self->hold_until = now + UTURN_HOLD;
+      return;
+    }
+
+    // don't allow overwrites when only straight is possible
+    if (now < self->hold_until && (!move_possible(paths, TURN_LEFT_ONELINE) && !move_possible(paths, TURN_RIGHT_ONELINE))) {
+      return;
+    }
+
+    // EDIT
+    // simply turn if only that direction exist
+    // Kinda confused bc I dont see a 360. 
+    int viablePaths = 0;
+    for (int x = 0; x < 4; x++) {
+      viablePaths += paths[x];
+    }
+    if (viablePaths == 1) {
+      if (move_possible(paths, GO_STRAIGHT)) {
+        lf_schedule_int(delay_turn, DELAY_NONE, GO_STRAIGHT);
+      } else if (move_possible(paths, TURN_LEFT_ONELINE)) {
+        lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
+      } else if (move_possible(paths, GO_STRAIGHT)) {
+        lf_schedule_int(delay_turn, DELAY_NONE, GO_STRAIGHT);
+      } else 
+    }
+
+    // keep using the last reading until it's too old
+    bool x_fresh = self->last_x != X_INVALID
+                   && lf_time_logical() - self->last_x_time < X_MAX_AGE;
+
+    if (!x_fresh) {
+      // not detected recently: turn in a random direction
+      if (rand() % 2) {
+        schedule_move(delay_turn, paths, TURN_LEFT_ONELINE, TURN_RIGHT_ONELINE, NO_MOVE);
+      } else {
+        schedule_move(delay_turn, paths, TURN_RIGHT_ONELINE, TURN_LEFT_ONELINE, NO_MOVE);
+      }
+    } else if (self->last_x <= FOV_MIDPOINT - FOV_ERR) {
+      schedule_move(delay_turn, paths, TURN_LEFT_ONELINE, GO_STRAIGHT, TURN_RIGHT_ONELINE);
+    } else if (self->last_x <= FOV_MIDPOINT + FOV_ERR) {
+      schedule_move(delay_turn, paths, GO_STRAIGHT, TURN_LEFT_ONELINE, TURN_RIGHT_ONELINE);
+    } else {
+      schedule_move(delay_turn, paths, TURN_RIGHT_ONELINE, GO_STRAIGHT, TURN_LEFT_ONELINE);
+    }
+  =}
+
+  // These must come after the reaction that sets motion_control.turn, otherwise
+  // LF sees a causality loop (paths -> turn -> paths).
+
+  // paths are only sent once calibration is done and the robot is driving
+  reaction(motion_control.paths) {=
+    self->driving = true;
+  =}
+
+  reaction(dist) {=
+    self->last_dist = dist->value;
+    self->last_dist_time = lf_time_logical();
+  =}
+}
+
+main reactor {
+  camera = new Camera()
+  uart = new UART()
+
+  uart.cam_out->camera.uart_data
+  cam_policy = new CameraPolicy()
+
+  camera.x -> cam_policy.x
+
+  uwb = new UWB()
+  uart.uwb_out -> uwb.uart_data
+  uwb.dist -> cam_policy.dist
+}
