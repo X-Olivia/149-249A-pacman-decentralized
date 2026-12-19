@@ -291,7 +291,8 @@ reactor Motion_control_line (p_line: time = 20ms) {
     reset state num_turn: int = 0
     reset state cmd_accepted: bool = false;
        
-    reaction(reset, turn) -> clear, motor.left_power, motor.right_power, reset(INTERSECTION){=      if (!self->cmd_accepted){
+    reaction(reset, turn) -> clear, motor.left_power, motor.right_power, reset(INTERSECTION){=      
+      if (!self->cmd_accepted){
       self->prevState = 1;
         if (self->last_cmd == 0) {
           if (self->availablePaths[0] == 1) {
@@ -466,6 +467,23 @@ reactor CameraPolicy (p_line: time= 20ms) {
     // don't allow overwrites when only straight is possible
     if (now < self->hold_until && (!move_possible(paths, TURN_LEFT_ONELINE) && !move_possible(paths, TURN_RIGHT_ONELINE))) {
       return;
+    }
+
+    // EDIT
+    // simply turn if only that direction exist
+    // Kinda confused bc I dont see a 360. 
+    int viablePaths = 0;
+    for (int x = 0; x < 4; x++) {
+      viablePaths += paths[x];
+    }
+    if (viablePaths == 1) {
+      if (move_possible(paths, GO_STRAIGHT)) {
+        lf_schedule_int(delay_turn, DELAY_NONE, GO_STRAIGHT);
+      } else if (move_possible(paths, TURN_LEFT_ONELINE)) {
+        lf_schedule_int(delay_turn, DELAY_NONE, TURN_LEFT_ONELINE);
+      } else if (move_possible(paths, GO_STRAIGHT)) {
+        lf_schedule_int(delay_turn, DELAY_NONE, GO_STRAIGHT);
+      } else 
     }
 
     // keep using the last reading until it's too old

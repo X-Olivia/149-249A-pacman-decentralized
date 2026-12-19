@@ -1,15 +1,23 @@
 /*
-DWM3000 tag for the ESP32-S3 CAM.
-Driver code is ported from firmware/UWB src/Tag/main_tag_edit, which is an edit of
+DWM3000 tag/anchor for the ESP32-S3 CAM.
+Driver code is ported from firmware/UWB src/Tag/main_tag_edit, and the anchor from
+the Anchor class in firmware/UWB src/Node/Node.ino. Both are edits of
 https://github.com/Circuit-Digest/ESP32-DWM3000-UWB-Indoor-RTLS-Tracker
-Changes: BLE/WiFi/Serial1 removed, everything file-local, and ranging runs as one
-blocking exchange with timeouts instead of a state machine stepped by loop().
+Exchange: Poll(1) -> Response(2) -> Final(3) -> Report(4) -> Result(5, distance in mm)
 */
 #include <Arduino.h>
 #include <SPI.h>
 #include "UWB.h"
+#include "RobotOut.h"
 
 namespace {
+
+#define UWB_PERIOD_MS 50         // time between ranging exchanges (tag)
+#define ANCHOR_TIMEOUT_MS 10     // anchor's max wait for the Final and the Result
+#define TX_DONE_TIMEOUT_US 1000  // max wait for a frame to finish sending
+#define UWB_TASK_STACK 4096
+#define UWB_TASK_CORE 1
+#define UWB_TASK_PRIORITY 1      // same as loop()
 
 // Ranging configuration
 #define TX_ANTENNA_DELAY 16350
@@ -332,13 +340,49 @@ void ds_sendFrame(int stage)
     setFrameLength(4);
     TXInstantRX();
 
-    for (int i = 0; i < 50; i++)
+    // callers read the TX timestamp next, which is only valid once sent
+    uint32_t start = micros();
+    while (!sentFrameSucc())
     {
-        if (sentFrameSucc())
+        if (micros() - start > TX_DONE_TIMEOUT_US)
+        {
+            Serial.println("[UWB] Could not send frame");
             return;
+        }
     }
-    Serial.println("[UWB] Could not send frame");
 }
+
+// Payloads are written with length 4: with length 0, write() only sends the
+// bytes the value needs, leaving stale bytes in the TX buffer.
+void ds_sendRTInfo(int t_roundB, int t_replyB)
+{
+    setMode(1);
+    write(0x14, 0x01, sender & 0xFF);
+    write(0x14, 0x02, destination & 0xFF);
+    write(0x14, 0x03, 4);
+    write(0x14, 0x04, t_roundB, 4);
+    write(0x14, 0x08, t_replyB, 4);
+    setFrameLength(12);
+    TXInstantRX(); // listens again once sent (for the Result)
+}
+
+void ds_sendResult(uint32_t dist_mm)
+{
+    setMode(1);
+    write(0x14, 0x01, sender & 0xFF);
+    write(0x14, 0x02, destination & 0xFF);
+    write(0x14, 0x03, 5);
+    write(0x14, 0x04, dist_mm, 4);
+    setFrameLength(8);
+    standardTX();
+}
+
+int getDestinationID()
+{
+    return read(0x12, 0x02) & 0xFF;
+}
+
+void standardRX() { writeFastCommand(0x02); }
 
 void ds_sendErrorFrame()
 {
@@ -623,6 +667,7 @@ int waitForFrame(uint32_t timeout_ms, uint32_t &elapsed_us)
             clearSystemStatus();
             return status;
         }
+        vTaskDelay(1); // let loop() run while waiting
     }
     elapsed_us = micros() - start;
     return 0;
@@ -673,7 +718,7 @@ bool awaitStage(int expected_stage, Reply which)
     return false;
 }
 
-// One complete exchange; see uwb_range().
+// One complete exchange (tag side)
 bool rangeOnce(float &raw_cm, float &filtered_cm)
 {
     // Poll (stage 1)
@@ -701,7 +746,110 @@ bool rangeOnce(float &raw_cm, float &filtered_cm)
     if (!isValidDistance(raw_cm))
         stats.out_of_range++;
     filtered_cm = updateFilteredDistance(raw_cm);
-    return filtered_cm > 0;
+    if (filtered_cm <= 0)
+        return false;
+
+    ds_sendResult((uint32_t)(filtered_cm * 10 + 0.5f)); // Result (mm), no reply
+    return true;
+}
+
+// ---------------- Anchor ----------------
+
+#define WAIT_FOREVER 0
+
+struct AnchorStats
+{
+    uint32_t polls = 0;
+    uint32_t reports = 0;
+    uint32_t no_final = 0;
+    uint32_t results = 0;
+} astats;
+uint32_t astats_start_ms = 0;
+
+void printAnchorStatsIfDue()
+{
+    uint32_t now = millis();
+    if (now - astats_start_ms < UWB_STATS_PERIOD_MS)
+        return;
+    Serial.printf("[UWB] %lums: polls=%lu reports=%lu no_final=%lu results=%lu\n",
+                  (unsigned long)(now - astats_start_ms),
+                  (unsigned long)astats.polls, (unsigned long)astats.reports,
+                  (unsigned long)astats.no_final, (unsigned long)astats.results);
+    astats = AnchorStats();
+    astats_start_ms = now;
+}
+
+// Set when a Poll arrives mid-exchange (the tag restarted); it's still in the RX buffer
+bool pending_poll = false;
+
+// Waits for a frame with the expected stage addressed to this anchor, skipping others.
+// Returns false on timeout (receiver re-armed) or when a Poll arrives instead.
+bool anchorAwait(int expected_stage, uint32_t timeout_ms)
+{
+    if (pending_poll && expected_stage == 1)
+    {
+        pending_poll = false;
+        return true;
+    }
+
+    uint32_t start = millis();
+    for (;;)
+    {
+        int status = receivedFrameSucc();
+        if (status)
+        {
+            clearSystemStatus();
+            if (status == 1 && !ds_isErrorFrame() && getDestinationID() == UWB_ANCHOR_ID)
+            {
+                int stage = ds_getStage();
+                if (stage == expected_stage)
+                    return true;
+                if (stage == 1)
+                {
+                    pending_poll = true;
+                    return false;
+                }
+            }
+            standardRX(); // not for us, or receiver error: keep listening
+        }
+        if (timeout_ms != WAIT_FOREVER && millis() - start > timeout_ms)
+        {
+            forceIdle();
+            standardRX();
+            return false;
+        }
+        vTaskDelay(1);
+    }
+}
+
+// One complete exchange (anchor side)
+void anchorExchange()
+{
+    anchorAwait(1, WAIT_FOREVER); // Poll
+    astats.polls++;
+    unsigned long long poll_rx = readRXTimestamp();
+    ds_sendFrame(2); // Response, then listens for the Final
+    unsigned long long resp_tx = readTXTimestamp();
+
+    if (!anchorAwait(3, ANCHOR_TIMEOUT_MS))
+    {
+        astats.no_final++;
+        return;
+    }
+    unsigned long long final_rx = readRXTimestamp();
+    ds_sendRTInfo((int)(final_rx - resp_tx), (int)(resp_tx - poll_rx)); // Report
+    astats.reports++;
+
+    if (anchorAwait(5, ANCHOR_TIMEOUT_MS))
+    {
+        uint32_t dist_mm = read(0x12, 0x04);
+        if (dist_mm > 0 && dist_mm <= MAX_DISTANCE * 10)
+        {
+            astats.results++;
+            ROBOT_PRINTF("UWB:%.1f\n", dist_mm / 10.0f);
+        }
+        standardRX();
+    }
 }
 
 } // namespace
@@ -741,28 +889,62 @@ bool uwb_setup()
 
     write(0x05, 0x08, 0xF0); // setupGPIO
     setTXAntennaDelay(TX_ANTENNA_DELAY);
+#if UWB_ROLE == UWB_ROLE_TAG
     sender = UWB_TAG_ID;
     destination = UWB_ANCHOR_ID;
+#else
+    sender = UWB_ANCHOR_ID;
+    destination = UWB_TAG_ID;
+#endif
 
     write(RF_CONF_REG, 0x1C, 0x34); // configureAsTX
     write(GEN_CFG_AES_HIGH_REG, 0x0C, 0xFDFDFDFD);
     clearSystemStatus();
 
-    Serial.printf("[UWB] ready (tag %d -> anchor %d, antenna delay %d)\n",
+    Serial.printf("[UWB] ready as %s (tag %d, anchor %d, antenna delay %d)\n",
+                  UWB_ROLE == UWB_ROLE_TAG ? "tag" : "anchor",
                   UWB_TAG_ID, UWB_ANCHOR_ID, ANTENNA_DELAY);
     uwb_ready = true;
     return true;
 }
 
-bool uwb_range(float &raw_cm, float &filtered_cm)
+#if UWB_ROLE == UWB_ROLE_TAG
+static void uwbTask(void *)
+{
+    TickType_t last_wake = xTaskGetTickCount();
+    for (;;)
+    {
+        float raw_cm = 0, cm = 0;
+        stats.attempts++;
+        if (rangeOnce(raw_cm, cm))
+        {
+            stats.ok++;
+            ROBOT_PRINTF("UWB:%.1f\n", cm);
+#if DEBUG_TO_SERIAL_MONITOR
+            ROBOT_PRINTF("  (raw %.1f cm)\n", raw_cm);
+#endif
+        }
+        printStatsIfDue();
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(UWB_PERIOD_MS));
+    }
+}
+#else
+static void uwbTask(void *)
+{
+    clearSystemStatus();
+    standardRX();
+    for (;;)
+    {
+        anchorExchange();
+        printAnchorStatsIfDue();
+    }
+}
+#endif
+
+void uwb_start_task()
 {
     if (!uwb_ready)
-        return false;
-
-    stats.attempts++;
-    bool ok = rangeOnce(raw_cm, filtered_cm);
-    if (ok)
-        stats.ok++;
-    printStatsIfDue();
-    return ok;
+        return;
+    xTaskCreatePinnedToCore(uwbTask, "uwb", UWB_TASK_STACK, NULL,
+                            UWB_TASK_PRIORITY, NULL, UWB_TASK_CORE);
 }

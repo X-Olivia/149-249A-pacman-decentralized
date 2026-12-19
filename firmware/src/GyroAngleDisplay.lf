@@ -15,7 +15,8 @@ target C {
   single-threaded: true
 }
 
-import Display, GyroAngle from <pololu-3pi-c>
+import Display from "lib/Display.lf"
+import GyroAngle from "lib/IMU.lf"
 
 main reactor {
   display = new Display()
